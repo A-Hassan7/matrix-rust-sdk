@@ -100,6 +100,16 @@ pub enum CollectStrategy {
     ///
     /// [MSC4153]: https://github.com/matrix-org/matrix-doc/pull/4153
     OnlyTrustedDevices,
+
+    /// Like [`CollectStrategy::ErrorOnVerifiedUserProblem`], except that an
+    /// unsigned device of *our own* user is left out instead of causing an
+    /// error.
+    ///
+    /// The device gets the keys again once it is signed. A device whose trust
+    /// is set to [`LocalTrust::Ignored`] still gets them. Devices of other
+    /// users are treated exactly as with
+    /// [`CollectStrategy::ErrorOnVerifiedUserProblem`].
+    ErrorOnVerifiedUserProblemExcludeOwnUnsigned,
 }
 
 impl CollectStrategy {
@@ -126,6 +136,7 @@ enum CollectStrategyDeserializationHelper {
     ErrorOnVerifiedUserProblem,
     IdentityBasedStrategy,
     OnlyTrustedDevices,
+    ErrorOnVerifiedUserProblemExcludeOwnUnsigned,
 }
 
 impl From<CollectStrategyDeserializationHelper> for CollectStrategy {
@@ -150,6 +161,9 @@ impl From<CollectStrategyDeserializationHelper> for CollectStrategy {
             ErrorOnVerifiedUserProblem => CollectStrategy::ErrorOnVerifiedUserProblem,
             IdentityBasedStrategy => CollectStrategy::IdentityBasedStrategy,
             OnlyTrustedDevices => CollectStrategy::OnlyTrustedDevices,
+            ErrorOnVerifiedUserProblemExcludeOwnUnsigned => {
+                CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned
+            }
         }
     }
 }
@@ -272,7 +286,8 @@ pub(crate) async fn collect_recipients_for_share_strategy(
                 update_recipients_for_user(&mut result, outbound, user_id, recipient_devices);
             }
         }
-        CollectStrategy::ErrorOnVerifiedUserProblem => {
+        CollectStrategy::ErrorOnVerifiedUserProblem
+        | CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned => {
             let mut unsigned_devices_of_verified_users: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> =
                 Default::default();
 
@@ -298,6 +313,7 @@ pub(crate) async fn collect_recipients_for_share_strategy(
 
                 let recipient_devices =
                     split_devices_for_user_for_error_on_verified_user_problem_strategy(
+                        share_strategy,
                         user_devices,
                         &own_identity,
                         &device_owner_identity,
@@ -537,7 +553,8 @@ pub(crate) async fn split_devices_for_share_strategy(
             }
         }
 
-        CollectStrategy::ErrorOnVerifiedUserProblem => {
+        CollectStrategy::ErrorOnVerifiedUserProblem
+        | CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned => {
             // We throw an error if any user has a verification violation. So we
             // loop through all the devices given, and check if the associated
             // user has a verification violation. If so, we add the device to
@@ -567,6 +584,7 @@ pub(crate) async fn split_devices_for_share_strategy(
                     verified_users_with_new_identities.insert(user_id.to_owned());
                 } else {
                     match handle_device_for_user_for_error_on_verified_user_problem_strategy(
+                        &share_strategy,
                         device,
                         own_identity.as_ref(),
                         device_owner_identity.as_ref(),
@@ -692,7 +710,8 @@ pub(crate) async fn withheld_code_for_device_for_share_strategy(
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_verifier,
         )),
-        CollectStrategy::ErrorOnVerifiedUserProblem => {
+        CollectStrategy::ErrorOnVerifiedUserProblem
+        | CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned => {
             if has_identity_verification_violation(
                 own_identity.as_ref(),
                 device_owner_identity.as_ref(),
@@ -706,6 +725,7 @@ pub(crate) async fn withheld_code_for_device_for_share_strategy(
                 ));
             }
             match handle_device_for_user_for_error_on_verified_user_problem_strategy(
+                &share_strategy,
                 device,
                 own_identity.as_ref(),
                 device_owner_identity.as_ref(),
@@ -901,6 +921,7 @@ fn should_withhold_to_dehydrated_device(
 ///   the devices that should receive the room key, and those that should
 ///   receive a withheld code.
 fn split_devices_for_user_for_error_on_verified_user_problem_strategy(
+    share_strategy: &CollectStrategy,
     user_devices: HashMap<OwnedDeviceId, DeviceData>,
     own_identity: &Option<OwnUserIdentityData>,
     device_owner_identity: &Option<UserIdentityData>,
@@ -916,6 +937,7 @@ fn split_devices_for_user_for_error_on_verified_user_problem_strategy(
 
     for d in user_devices.into_values() {
         match handle_device_for_user_for_error_on_verified_user_problem_strategy(
+            share_strategy,
             &d,
             own_identity.as_ref(),
             device_owner_identity.as_ref(),
@@ -952,6 +974,7 @@ enum ErrorOnVerifiedUserProblemDeviceDecision {
 }
 
 fn handle_device_for_user_for_error_on_verified_user_problem_strategy(
+    share_strategy: &CollectStrategy,
     device: &DeviceData,
     own_identity: Option<&OwnUserIdentityData>,
     device_owner_identity: Option<&UserIdentityData>,
@@ -971,7 +994,13 @@ fn handle_device_for_user_for_error_on_verified_user_problem_strategy(
         #[cfg(feature = "experimental-x509-identity-verification")]
         x509_verifier,
     ) {
-        ErrorOnVerifiedUserProblemDeviceDecision::UnsignedOfVerified
+        if *share_strategy == CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned
+            && own_identity.is_some_and(|own_identity| own_identity.user_id() == device.user_id())
+        {
+            ErrorOnVerifiedUserProblemDeviceDecision::Withhold(WithheldCode::Unverified)
+        } else {
+            ErrorOnVerifiedUserProblemDeviceDecision::UnsignedOfVerified
+        }
     } else if device.is_dehydrated()
         && device_owner_identity.is_none_or(|owner_id| {
             // Dehydrated devices must be signed by their owners, whether or not
@@ -3398,5 +3427,242 @@ mod tests {
             encryption_settings.clone(),
         )
         .expect("creating an outbound group session should not fail")
+    }
+
+    /// Tests for
+    /// [`CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned`].
+    mod exclude_own_unsigned {
+        use std::collections::BTreeSet;
+
+        use ruma::api::client::keys::get_keys::v3::Response as KeyQueryResponse;
+        use test_json::keys_query_sets::VerificationViolationTestData as DataSet;
+
+        use super::*;
+
+        const STRATEGY: CollectStrategy =
+            CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned;
+
+        /// The setup of [`unsigned_of_verified_setup`], where we have a signed
+        /// and an unsigned device too.
+        async fn setup() -> OlmMachine {
+            let machine = unsigned_of_verified_setup().await;
+            machine.mark_request_as_sent(&TransactionId::new(), &own_keys()).await.unwrap();
+            machine
+        }
+
+        fn own_keys() -> KeyQueryResponse {
+            let mut own_keys = DataSet::own_keys_query_response_1();
+            own_keys.device_keys.insert(
+                DataSet::own_id().to_owned(),
+                BTreeMap::from([
+                    DataSet::own_signed_device_keys(),
+                    DataSet::own_unsigned_device_keys(),
+                ]),
+            );
+            own_keys
+        }
+
+        /// Who gets the keys and who is told that they don't, or the error.
+        async fn outcome(
+            machine: &OlmMachine,
+            users: &[&UserId],
+            strategy: CollectStrategy,
+        ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+            let settings = EncryptionSettings { sharing_strategy: strategy, ..Default::default() };
+            let group_session = create_test_outbound_group_session(machine, &settings);
+            let result = collect_session_recipients(
+                machine.store(),
+                users.iter().copied(),
+                &settings,
+                &group_session,
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+
+            Ok((
+                result.devices.values().flatten().map(|d| d.device_id().to_string()).collect(),
+                result
+                    .withheld_devices
+                    .iter()
+                    .map(|(d, code)| format!("{} {}", d.device_id(), code.as_str()))
+                    .collect(),
+            ))
+        }
+
+        fn set<const N: usize>(items: [String; N]) -> BTreeSet<String> {
+            items.into()
+        }
+
+        #[async_test]
+        async fn test_own_unsigned_device_is_left_out() {
+            let machine = setup().await;
+            let signed = DataSet::own_signed_device_id();
+            let unsigned = DataSet::own_unsigned_device_id();
+
+            // Today's strategy refuses to share.
+            let error = outcome(
+                &machine,
+                &[DataSet::own_id()],
+                CollectStrategy::ErrorOnVerifiedUserProblem,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("VerifiedUserHasUnsignedDevice"), "{error}");
+
+            let (shared, withheld) =
+                outcome(&machine, &[DataSet::own_id()], STRATEGY).await.unwrap();
+            assert_eq!(shared, set([signed.to_string()]));
+            assert_eq!(withheld, set([format!("{unsigned} m.unverified")]));
+
+            #[cfg(feature = "experimental-send-custom-to-device")]
+            {
+                let devices = vec![
+                    get_device_data(&machine, DataSet::own_id(), &signed).await,
+                    get_device_data(&machine, DataSet::own_id(), &unsigned).await,
+                ];
+                let (shared, withheld) =
+                    split_devices_for_share_strategy(machine.store(), devices, STRATEGY)
+                        .await
+                        .unwrap();
+                assert_eq!(shared[0].device_id(), signed);
+                assert_eq!(withheld[0].0.device_id(), unsigned);
+                assert_eq!((shared.len(), withheld.len()), (1, 1));
+            }
+
+            let code = withheld_code_for_device_for_share_strategy(
+                &get_device_data(&machine, DataSet::own_id(), &unsigned).await,
+                STRATEGY,
+                &get_own_identity_data(&machine, DataSet::own_id()).await,
+                &get_user_identity_data(&machine, DataSet::own_id()).await,
+                #[cfg(feature = "experimental-x509-identity-verification")]
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, Some(WithheldCode::Unverified));
+        }
+
+        #[async_test]
+        async fn test_ignored_own_unsigned_device_gets_the_keys() {
+            let machine = setup().await;
+            let signed = DataSet::own_signed_device_id();
+            let unsigned = DataSet::own_unsigned_device_id();
+
+            machine
+                .get_device(DataSet::own_id(), &unsigned, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .set_local_trust(LocalTrust::Ignored)
+                .await
+                .unwrap();
+
+            let (shared, withheld) =
+                outcome(&machine, &[DataSet::own_id()], STRATEGY).await.unwrap();
+            assert_eq!(shared, set([signed.to_string(), unsigned.to_string()]));
+            assert_eq!(withheld, set([]));
+        }
+
+        #[async_test]
+        async fn test_own_device_gets_the_keys_once_signed() {
+            let machine = setup().await;
+            let signed = DataSet::own_signed_device_id();
+            let unsigned = DataSet::own_unsigned_device_id();
+
+            // Sign the device, and see the signature next to its own one in the
+            // next `/keys/query` response.
+            let upload = machine
+                .get_device(DataSet::own_id(), &unsigned, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .verify()
+                .await
+                .unwrap();
+            let (_, signed_keys) = upload.signed_keys[DataSet::own_id()].iter().next().unwrap();
+            let mut own_keys = own_keys();
+            let keys = own_keys
+                .device_keys
+                .get_mut(DataSet::own_id())
+                .unwrap()
+                .get_mut(&unsigned)
+                .unwrap();
+            let mut merged: serde_json::Value = keys.deserialize_as_unchecked().unwrap();
+            let new: serde_json::Value = serde_json::from_str(signed_keys.get()).unwrap();
+            for (id, signature) in
+                new["signatures"][DataSet::own_id().as_str()].as_object().unwrap()
+            {
+                merged["signatures"][DataSet::own_id().as_str()][id] = signature.clone();
+            }
+            *keys = ruma::serde::Raw::new(&merged).unwrap().cast_unchecked();
+            machine.mark_request_as_sent(&TransactionId::new(), &own_keys).await.unwrap();
+
+            let (shared, withheld) =
+                outcome(&machine, &[DataSet::own_id()], STRATEGY).await.unwrap();
+            assert_eq!(shared, set([signed.to_string(), unsigned.to_string()]));
+            assert_eq!(withheld, set([]));
+        }
+
+        /// Whatever state another user is in, the outcome is that of
+        /// [`CollectStrategy::ErrorOnVerifiedUserProblem`].
+        #[async_test]
+        async fn test_other_users_are_treated_as_before() {
+            async fn assert_same(
+                machine: &OlmMachine,
+                user: &UserId,
+                expected: Result<usize, &str>,
+            ) {
+                let before =
+                    outcome(machine, &[user], CollectStrategy::ErrorOnVerifiedUserProblem).await;
+                assert_eq!(outcome(machine, &[user], STRATEGY).await, before);
+                match (before, expected) {
+                    (Ok((shared, _)), Ok(count)) => assert_eq!(shared.len(), count),
+                    (Err(error), Err(kind)) => assert!(error.contains(kind), "{error}"),
+                    (before, expected) => panic!("{before:?} instead of {expected:?}"),
+                }
+            }
+
+            let bob = DataSet::bob_id();
+
+            // A verified user with an unsigned device, which is an error until
+            // the device is blacklisted or ignored.
+            let machine = setup().await;
+            assert_same(&machine, bob, Err("VerifiedUserHasUnsignedDevice")).await;
+            let device =
+                machine.get_device(bob, DataSet::bob_device_2_id(), None).await.unwrap().unwrap();
+            device.set_local_trust(LocalTrust::BlackListed).await.unwrap();
+            assert_same(&machine, bob, Ok(1)).await;
+            device.set_local_trust(LocalTrust::Ignored).await.unwrap();
+            assert_same(&machine, bob, Ok(2)).await;
+
+            // The same in a room with our own unsigned device: only the other
+            // user is in the error.
+            device.set_local_trust(LocalTrust::Unset).await.unwrap();
+            let error = outcome(&machine, &[DataSet::own_id(), bob], STRATEGY).await.unwrap_err();
+            assert!(error.contains("VerifiedUserHasUnsignedDevice"), "{error}");
+            assert!(error.contains(bob.as_str()), "{error}");
+            assert!(!error.contains(DataSet::own_id().as_str()), "{error}");
+
+            // A verified user who changed their identity, before and after
+            // withdrawing the verification.
+            let rotated = DataSet::bob_keys_query_response_rotated();
+            machine.mark_request_as_sent(&TransactionId::new(), &rotated).await.unwrap();
+            assert_same(&machine, bob, Err("VerifiedUserChangedIdentity")).await;
+            let identity = machine.get_identity(bob, None).await.unwrap().unwrap();
+            identity.withdraw_verification().await.unwrap();
+            assert_same(&machine, bob, Ok(2)).await;
+
+            // A user with an identity we didn't verify, with a signed and an
+            // unsigned device.
+            let carol = DataSet::carol_keys_query_response_unsigned();
+            machine.mark_request_as_sent(&TransactionId::new(), &carol).await.unwrap();
+            assert_same(&machine, DataSet::carol_id(), Ok(2)).await;
+
+            // A user without an identity, and one with signed devices only.
+            let machine = test_machine().await;
+            import_known_users_to_test_machine(&machine).await;
+            assert_same(&machine, KeyDistributionTestData::dave_id(), Ok(1)).await;
+            assert_same(&machine, KeyDistributionTestData::good_id(), Ok(2)).await;
+        }
     }
 }

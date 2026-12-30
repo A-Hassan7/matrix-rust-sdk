@@ -829,7 +829,9 @@ impl GroupSessionManager {
     ) -> OlmResult<Vec<ToDeviceRequest>> {
         // Only allow conservative sharing strategies
         let collect_strategy = match collect_strategy {
-            CollectStrategy::AllDevices | CollectStrategy::ErrorOnVerifiedUserProblem => {
+            CollectStrategy::AllDevices
+            | CollectStrategy::ErrorOnVerifiedUserProblem
+            | CollectStrategy::ErrorOnVerifiedUserProblemExcludeOwnUnsigned => {
                 warn!(
                     "Ignoring request to use unsafe sharing strategy {collect_strategy:?} \
                      for room key history sharing",

@@ -2,6 +2,7 @@ mod backups;
 mod cross_signing;
 #[cfg(feature = "unstable-msc3814")]
 mod dehydrated_devices;
+mod own_devices;
 mod recovery;
 mod room_creation;
 mod secret_storage;

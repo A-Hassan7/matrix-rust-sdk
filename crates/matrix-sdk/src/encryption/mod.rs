@@ -116,6 +116,7 @@ pub mod backups;
 pub mod dehydrated_devices;
 pub mod futures;
 pub mod identities;
+pub mod own_devices;
 pub mod recovery;
 pub mod secret_storage;
 pub(crate) mod tasks;
