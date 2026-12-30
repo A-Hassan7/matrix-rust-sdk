@@ -18,6 +18,7 @@ mod identity_status_change;
 mod live_locations_observer;
 mod notification;
 mod notification_settings;
+mod own_devices;
 mod password_strength;
 mod platform;
 mod qr_code;
