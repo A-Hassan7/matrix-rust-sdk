@@ -18,11 +18,13 @@ use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt;
 use matrix_sdk::{Error, assert_let_timeout, test_utils::mocks::MatrixMockServer};
-use matrix_sdk_base::store::QueueWedgeError;
+use matrix_sdk_base::store::{QueueWedgeError, SerializableEventContent};
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{EventItemOrigin, EventSendState, RoomExt};
 use ruma::{
-    MilliSecondsSinceUnixEpoch, event_id, events::room::message::RoomMessageEventContent, room_id,
+    MilliSecondsSinceUnixEpoch, TransactionId, event_id,
+    events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
+    room_id, uint,
 };
 use serde_json::json;
 use strass::assert_let;
@@ -432,4 +434,60 @@ async fn test_no_duplicate_date_divider() {
     assert_eq!(value.event_id().unwrap(), "$ev3");
 
     assert_pending!(timeline_stream);
+}
+
+/// A message that waited in the send queue since before the timeline was
+/// created has the time it was queued at, also if that was on another day.
+#[async_test]
+async fn test_waiting_message_has_the_time_it_was_queued_at() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    server.mock_room_state_encryption().plain().mount().await;
+    client.send_queue().set_enabled(false).await;
+
+    let now = MilliSecondsSinceUnixEpoch::now();
+    let two_days_ago = MilliSecondsSinceUnixEpoch(now.get() - uint!(172_800_000));
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(factory.text_msg("today").server_ts(now)),
+        )
+        .await;
+
+    let content: AnyMessageLikeEventContent = RoomMessageEventContent::text_plain("waiting").into();
+    client
+        .state_store()
+        .save_send_queue_request(
+            room_id,
+            TransactionId::new(),
+            two_days_ago,
+            SerializableEventContent::new(&content).unwrap().into(),
+            0,
+        )
+        .await
+        .unwrap();
+
+    let timeline = room.timeline().await.unwrap();
+    timeline.send(RoomMessageEventContent::text_plain("new").into()).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+
+    let items = timeline.items().await;
+    let events: Vec<_> = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .map(|event| (event.content().as_message().unwrap().body().to_owned(), event.timestamp()))
+        .collect();
+
+    // It keeps its place at the end, in front of what was written after it.
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], ("today".to_owned(), now));
+    assert_eq!(events[1], ("waiting".to_owned(), two_days_ago));
+    assert_eq!(events[2].0, "new");
+    assert!(events[2].1 >= now);
+
+    // Each change of the day has its divider.
+    assert_eq!(items.iter().filter(|item| item.is_date_divider()).count(), 3);
 }

@@ -192,7 +192,10 @@ impl<P: RoomDataProvider> TimelineState<P> {
             sender_profile: own_profile,
             forwarder: None,
             forwarder_profile: None,
-            timestamp: MilliSecondsSinceUnixEpoch::now(),
+            // The event may have been waiting in the send queue for a while.
+            timestamp: send_handle
+                .as_ref()
+                .map_or_else(MilliSecondsSinceUnixEpoch::now, |handle| handle.created_at),
             read_receipts: Default::default(),
             // An event sent by ourselves is never matched against push rules.
             is_highlighted: false,
