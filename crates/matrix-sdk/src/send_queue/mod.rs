@@ -172,9 +172,10 @@ use ruma::{
     TransactionId, UInt, UserId,
     api::error::ErrorKind,
     events::{
-        AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, TimelineEventType,
+        AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, MessageLikeEventType,
+        TimelineEventType,
         reaction::ReactionEventContent,
-        relation::Annotation,
+        relation::{Annotation, RelationType},
         room::{
             MediaSource,
             message::{FormattedBody, RoomMessageEventContent},
@@ -182,6 +183,7 @@ use ruma::{
     },
     serde::Raw,
 };
+use serde::Deserialize;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, oneshot};
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -378,8 +380,10 @@ impl SendQueue {
     /// retrying, editing or aborting it with its [`SendHandle`] first marks
     /// what waits behind it and was queued longer ago than `max_age` as wedged
     /// too, so that each of these must be retried or aborted on its own.
-    /// Redactions are never held back, nor is a request that was already
-    /// retried with its handle.
+    /// This only holds for messages: what belongs to another event, such as an
+    /// edit, a reaction, a vote or a redaction, always follows, as it has no
+    /// place of its own where it could be retried. A request that was already
+    /// retried with its handle isn't held back again either.
     ///
     /// Requests are still sent in order, so a more recent request waits for the
     /// older ones in front of it.
@@ -1695,6 +1699,30 @@ fn observed_transaction_id(request: &QueuedRequest) -> &TransactionId {
     }
 }
 
+/// Whether this is a message with a place of its own in a timeline, as opposed
+/// to something that belongs to another event, such as an edit, a reaction or a
+/// vote.
+///
+/// Anything else that is unknown here counts as not being one.
+pub(crate) fn is_message(content: &SerializableEventContent) -> bool {
+    #[derive(Deserialize)]
+    struct Relation {
+        rel_type: Option<RelationType>,
+    }
+
+    let (content, event_type) = content.raw();
+
+    matches!(
+        MessageLikeEventType::from(event_type),
+        MessageLikeEventType::RoomMessage
+            | MessageLikeEventType::Sticker
+            | MessageLikeEventType::UnstablePollStart
+    ) && !matches!(
+        content.get_field::<Relation>("m.relates_to"),
+        Ok(Some(Relation { rel_type: Some(RelationType::Replacement) }))
+    )
+}
+
 /// Whether `time` is at most `max_age` before `now`, and not after it.
 pub(crate) fn is_recent(
     time: MilliSecondsSinceUnixEpoch,
@@ -1877,9 +1905,12 @@ impl QueueStorage {
             .await?)
     }
 
-    /// If the given request is wedged and blocks the queue, mark those behind
-    /// it that were queued longer ago than `max_age` as wedged too, and return
-    /// them.
+    /// If the given request is wedged and blocks the queue, mark the messages
+    /// behind it that were queued longer ago than `max_age` as wedged too, and
+    /// return them.
+    ///
+    /// Anything that isn't a message must stay as it is: observers couldn't
+    /// tell that it blocks the queue, nor retry it.
     async fn hold_back_old_requests(
         &self,
         transaction_id: &TransactionId,
@@ -1913,9 +1944,14 @@ impl QueueStorage {
 
         for request in requests {
             let observed_id = observed_transaction_id(&request);
+            let is_message = match &request.kind {
+                QueuedRequestKind::Event { content, .. } => is_message(content),
+                QueuedRequestKind::MediaUpload { .. } => true,
+                QueuedRequestKind::Redaction { .. } => false,
+            };
 
-            if request.is_wedged()
-                || matches!(request.kind, QueuedRequestKind::Redaction { .. })
+            if !is_message
+                || request.is_wedged()
                 || is_recent(request.created_at, now, max_age)
                 || observed_id == transaction_id
                 || self.hold_back_state.lock().retried.contains(observed_id)
@@ -3653,9 +3689,29 @@ impl SendHandle {
         result
     }
 
-    /// Implementation of [`Self::unwedge`], for a retry that nobody asked for:
-    /// without holding back what waits behind the request.
-    pub(crate) async fn unwedge_request(&self) -> Result<(), RoomSendQueueError> {
+    /// Like [`Self::unwedge`], for a retry that nobody asked for: messages that
+    /// wait behind the request only follow up to the given age, whatever the
+    /// limit of the queue.
+    pub(crate) async fn unwedge_automatically(
+        &self,
+        max_age: Duration,
+    ) -> Result<(), RoomSendQueueError> {
+        let held_back = self
+            .room
+            .inner
+            .queue
+            .hold_back_old_requests(&self.transaction_id, max_age)
+            .await
+            .map_err(RoomSendQueueError::StorageError)?;
+
+        let result = self.unwedge_request().await;
+        self.room.report_held_back(held_back).await;
+        result
+    }
+
+    /// Implementation of [`Self::unwedge`], without holding back what waits
+    /// behind the request.
+    async fn unwedge_request(&self) -> Result<(), RoomSendQueueError> {
         let room = &self.room.inner;
 
         // If we have media handles, try to unwedge them.

@@ -973,7 +973,8 @@ impl Client {
     /// message that blocked its room's send queue is retried or removed.
     ///
     /// What waits behind that message and was queued longer ago than `max_age`
-    /// is marked as failed too, and must be retried or removed on its own.
+    /// is marked as failed too, and must be retried or removed on its own. This
+    /// only holds for messages, not for edits, reactions, votes and the like.
     /// `None`, the default, means that there is no limit.
     pub fn set_send_queue_max_waiting_age(&self, max_age: Option<Duration>) {
         self.inner.send_queue().set_max_waiting_age(max_age);

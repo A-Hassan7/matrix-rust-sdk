@@ -35,14 +35,17 @@ impl Encryption {
     /// unsigned devices of our own user and of nobody else, and return how many
     /// there were.
     ///
-    /// Messages that wait behind them are sent too. A send queue that is
-    /// disabled stays so, and sends them once it is enabled.
+    /// Messages that wait behind them are sent too, unless they're older than
+    /// `max_age`: those are marked as failed. A send queue that is disabled
+    /// stays so, and sends them once it is enabled.
     ///
     /// # Arguments
     ///
     /// * `max_age` - Messages that were queued longer ago than this are left as
     ///   they are, and so is what waits behind them, whatever its age. They can
-    ///   still be retried one by one with their send handle.
+    ///   still be retried one by one with their send handle. What isn't a
+    ///   message, such as an edit, a reaction or a vote, is retried whatever
+    ///   its age.
     pub async fn retry_messages_blocked_by_own_devices(
         &self,
         max_age: Duration,

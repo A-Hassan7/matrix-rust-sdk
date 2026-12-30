@@ -8,7 +8,7 @@ use ruma::{DeviceId, MilliSecondsSinceUnixEpoch};
 use super::Encryption;
 use crate::{
     Result,
-    send_queue::{LocalEchoContent, RoomSendQueueError, is_recent},
+    send_queue::{LocalEchoContent, RoomSendQueueError, is_message, is_recent},
 };
 
 /// The outcome of [`Encryption::accept_own_device`].
@@ -92,8 +92,9 @@ impl Encryption {
     /// unsigned devices of our own user and of nobody else, and return how many
     /// there were.
     ///
-    /// Messages that wait behind them are sent too. A send queue that is
-    /// disabled stays so, and sends them once it is enabled.
+    /// Messages that wait behind them are sent too, unless they're older than
+    /// `max_age`: those are marked as failed. A send queue that is disabled
+    /// stays so, and sends them once it is enabled.
     ///
     /// # Arguments
     ///
@@ -101,6 +102,9 @@ impl Encryption {
     ///   they are, and so is what waits behind them, whatever its age. They can
     ///   still be retried one by one with [`SendHandle::unwedge`]. A message
     ///   whose time lies in the future is left too, as its age isn't known.
+    ///   What isn't a message, such as an edit, a reaction or a vote, is
+    ///   retried whatever its age, as it has no place of its own where that
+    ///   could be done.
     ///
     /// [`SendHandle::unwedge`]: crate::send_queue::SendHandle::unwedge
     pub async fn retry_messages_blocked_by_own_devices(
@@ -113,14 +117,16 @@ impl Encryption {
         let mut retried = 0;
         for echo in self.client.send_queue().local_echoes().await?.into_values().flatten() {
             if let LocalEchoContent::Event {
+                serialized_event,
                 send_handle,
                 send_error: Some(QueueWedgeError::InsecureDevices { user_device_map }),
                 ..
             } = echo.content
                 && user_device_map.keys().all(|user| user == user_id)
-                && is_recent(send_handle.created_at, now, max_age)
+                && (!is_message(&serialized_event)
+                    || is_recent(send_handle.created_at, now, max_age))
             {
-                send_handle.unwedge_request().await?;
+                send_handle.unwedge_automatically(max_age).await?;
                 retried += 1;
             }
         }

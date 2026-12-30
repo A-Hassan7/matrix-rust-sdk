@@ -16,9 +16,11 @@ use matrix_sdk_test::async_test;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedTransactionId, TransactionId, UInt, device_id, event_id,
     events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
-    owned_event_id, owned_mxc_uri, room_id, uint, user_id,
+    owned_event_id, owned_mxc_uri, room_id,
+    serde::Raw,
+    uint, user_id,
 };
-use serde_json::Value;
+use serde_json::{Value, json, value::to_raw_value};
 use tokio::{sync::broadcast::Receiver, time::timeout};
 
 const LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -67,6 +69,13 @@ impl Setup {
         let content: AnyMessageLikeEventContent =
             RoomMessageEventContent::text_plain(minutes.to_string()).into();
         self.queue(SerializableEventContent::new(&content).unwrap().into(), minutes).await
+    }
+
+    /// Queue any event as if it had been written so many minutes ago.
+    async fn event(&self, event_type: &str, content: Value, minutes: u64) -> OwnedTransactionId {
+        let content = Raw::from_json(to_raw_value(&content).unwrap());
+        self.queue(SerializableEventContent::from_raw(content, event_type.into()).into(), minutes)
+            .await
     }
 
     async fn fail(&self, transaction_id: &TransactionId, error: QueueWedgeError) {
@@ -326,6 +335,137 @@ async fn test_redaction_is_not_held_back() {
     setup.handle(&blocking).await.unwedge().await.unwrap();
 
     assert_eq!(setup.settle().await, (vec![blocking, redaction], vec![]));
+}
+
+/// What only changes another item has no place of its own where it could be
+/// retried, so it is never held back. Otherwise it would block the queue, and
+/// nobody could tell.
+#[async_test]
+async fn test_what_belongs_to_another_event_is_not_held_back() {
+    let relation = |rel_type: &str| json!({ "rel_type": rel_type, "event_id": "$1" });
+    let edit = json!({
+        "msgtype": "m.text",
+        "body": "* edited",
+        "m.new_content": { "msgtype": "m.text", "body": "edited" },
+        "m.relates_to": relation("m.replace"),
+    });
+    let poll = json!({
+        "question": { "org.matrix.msc1767.text": "Where?" },
+        "kind": "org.matrix.msc3381.poll.disclosed",
+        "max_selections": 1,
+        "answers": [{ "id": "a", "org.matrix.msc1767.text": "Here" }],
+    });
+    let poll_edit = json!({
+        "m.new_content": { "org.matrix.msc3381.poll.start": poll },
+        "m.relates_to": relation("m.replace"),
+    });
+    let vote = json!({
+        "org.matrix.msc3381.poll.response": { "answers": ["a"] },
+        "m.relates_to": relation("m.reference"),
+    });
+    let poll_end = json!({
+        "org.matrix.msc3381.poll.end": {},
+        "org.matrix.msc1767.text": "Ended",
+        "m.relates_to": relation("m.reference"),
+    });
+    let reaction =
+        json!({ "m.relates_to": { "rel_type": "m.annotation", "event_id": "$1", "key": "👍" } });
+    let decline = json!({ "m.relates_to": relation("m.reference") });
+
+    for (event_type, content) in [
+        ("m.room.message", edit),
+        ("org.matrix.msc3381.poll.start", poll_edit),
+        ("org.matrix.msc3381.poll.response", vote),
+        ("org.matrix.msc3381.poll.end", poll_end),
+        ("m.reaction", reaction),
+        ("org.matrix.msc4310.rtc.decline", decline),
+    ] {
+        let mut setup = Setup::new().await;
+        let blocking = setup.failed_message(180).await;
+        let other = setup.event(event_type, content, 120).await;
+        let recent = setup.message(59).await;
+
+        setup.handle(&blocking).await.unwedge().await.unwrap();
+
+        assert_eq!(setup.settle().await, (vec![blocking, other, recent], vec![]), "{event_type}");
+    }
+}
+
+/// A message is held back whatever it relates to, and so are the other kinds
+/// that have their own place in a timeline.
+#[async_test]
+async fn test_every_kind_of_message_is_held_back() {
+    let reply = json!({
+        "msgtype": "m.text",
+        "body": "reply",
+        "m.relates_to": { "m.in_reply_to": { "event_id": "$1" } },
+    });
+    let in_thread = json!({
+        "msgtype": "m.text",
+        "body": "in a thread",
+        "m.relates_to": { "rel_type": "m.thread", "event_id": "$1" },
+    });
+    let location = json!({ "msgtype": "m.location", "body": "Here", "geo_uri": "geo:51.5,-0.1" });
+    let sticker = json!({ "body": "sticker", "info": {}, "url": "mxc://b.c/sticker" });
+    let poll = json!({
+        "org.matrix.msc1767.text": "Where?",
+        "org.matrix.msc3381.poll.start": {
+            "question": { "org.matrix.msc1767.text": "Where?" },
+            "kind": "org.matrix.msc3381.poll.disclosed",
+            "max_selections": 1,
+            "answers": [{ "id": "a", "org.matrix.msc1767.text": "Here" }],
+        },
+    });
+
+    for (event_type, content) in [
+        ("m.room.message", reply),
+        ("m.room.message", in_thread),
+        ("m.room.message", location),
+        ("m.sticker", sticker),
+        ("org.matrix.msc3381.poll.start", poll),
+    ] {
+        let mut setup = Setup::new().await;
+        let blocking = setup.failed_message(180).await;
+        let old = setup.event(event_type, content, 120).await;
+
+        setup.handle(&blocking).await.unwedge().await.unwrap();
+
+        assert_eq!(setup.settle().await.0, [blocking], "{event_type}");
+        assert!(setup.error(&old).await.is_some(), "{event_type}");
+    }
+}
+
+/// An old vote that failed because of an own device would block the queue
+/// without anybody noticing, so it is retried whatever its age. The old message
+/// behind it still doesn't follow by itself.
+#[async_test]
+async fn test_old_vote_blocked_by_own_devices_is_retried() {
+    let mut setup = Setup::new().await;
+    // This doesn't depend on the limit for the queue.
+    setup.client.send_queue().set_max_waiting_age(None);
+    let vote = json!({
+        "org.matrix.msc3381.poll.response": { "answers": ["a"] },
+        "m.relates_to": { "rel_type": "m.reference", "event_id": "$1" },
+    });
+    let vote = setup.event("org.matrix.msc3381.poll.response", vote, 180).await;
+    let own_user = setup.client.user_id().unwrap().to_owned();
+    let user_device_map = [(own_user, vec![device_id!("TABLET").to_owned()])].into();
+    setup.fail(&vote, QueueWedgeError::InsecureDevices { user_device_map }).await;
+    let old = setup.message(61).await;
+    let recent = setup.message(59).await;
+
+    let encryption = setup.client.encryption();
+    assert_eq!(encryption.retry_messages_blocked_by_own_devices(LIMIT).await.unwrap(), 1);
+
+    let (sent, failed) = setup.settle().await;
+    assert_eq!(sent, [vote]);
+    assert!(!failed.is_empty() && failed.iter().all(|id| *id == old), "{failed:?}");
+    // What was marked just now isn't retried the next time either.
+    assert_eq!(encryption.retry_messages_blocked_by_own_devices(LIMIT).await.unwrap(), 0);
+
+    setup.handle(&old).await.unwedge().await.unwrap();
+
+    assert_eq!(setup.settle().await, (vec![old, recent], vec![]));
 }
 
 /// A reason that is about devices or users holds for what waited too, so it is
