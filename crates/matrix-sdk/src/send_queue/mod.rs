@@ -135,7 +135,7 @@
 //! remembered and fixed up into the media event, just before sending it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::IntoFuture,
     str::FromStr as _,
     sync::{
@@ -328,6 +328,7 @@ impl SendQueue {
             &self.client,
             owned_room_id.clone(),
             data.report_media_upload_progress.clone(),
+            data.max_waiting_age.clone(),
         );
 
         map.insert(owned_room_id, room_q.clone());
@@ -367,6 +368,23 @@ impl SendQueue {
     /// Enable or disable progress reporting for media uploads.
     pub fn enable_upload_progress(&self, enabled: bool) {
         self.data().report_media_upload_progress.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Limit how old a request may be to follow by itself, once the failed
+    /// request that blocked its room's queue is retried or aborted.
+    ///
+    /// By default there is no limit: everything that waits behind a wedged
+    /// request is sent as soon as that one is out of the way. With a limit,
+    /// retrying, editing or aborting it with its [`SendHandle`] first marks
+    /// what waits behind it and was queued longer ago than `max_age` as wedged
+    /// too, so that each of these must be retried or aborted on its own.
+    /// Redactions are never held back, nor is a request that was already
+    /// retried with its handle.
+    ///
+    /// Requests are still sent in order, so a more recent request waits for the
+    /// older ones in front of it.
+    pub fn set_max_waiting_age(&self, max_age: Option<Duration>) {
+        *self.data().max_waiting_age.lock() = max_age;
     }
 
     /// Subscribe to all updates for all rooms.
@@ -474,6 +492,9 @@ pub(super) struct SendQueueData {
     /// Will media upload progress be reported via send queue updates?
     report_media_upload_progress: Arc<AtomicBool>,
 
+    /// See [`SendQueue::set_max_waiting_age`].
+    max_waiting_age: Arc<SyncMutex<Option<Duration>>>,
+
     /// Task watching for the session getting a working access token again.
     session_change_task: OnceLock<BackgroundTaskHandle>,
 }
@@ -491,6 +512,7 @@ impl SendQueueData {
             error_sender,
             is_dropping: Arc::new(false.into()),
             report_media_upload_progress: Arc::new(false.into()),
+            max_waiting_age: Default::default(),
             session_change_task: OnceLock::new(),
         }
     }
@@ -533,6 +555,7 @@ impl std::fmt::Debug for RoomSendQueue {
 }
 
 impl RoomSendQueue {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         globally_enabled: bool,
         global_update_sender: broadcast::Sender<SendQueueUpdate>,
@@ -541,6 +564,7 @@ impl RoomSendQueue {
         client: &Client,
         room_id: OwnedRoomId,
         report_media_upload_progress: Arc<AtomicBool>,
+        max_waiting_age: Arc<SyncMutex<Option<Duration>>>,
     ) -> Self {
         let (update_sender, _) = broadcast::channel(32);
 
@@ -574,6 +598,7 @@ impl RoomSendQueue {
                 queue,
                 notifier,
                 locally_enabled,
+                max_waiting_age,
             }),
         }
     }
@@ -802,6 +827,20 @@ impl RoomSendQueue {
 
                 Ok(None) => {
                     trace!("queue is empty or blocked on a wedged request, sleeping");
+
+                    // What was sent before made observers believe that the
+                    // queue works again, so tell them that it's blocked.
+                    match queue.take_blocking_held_back_request().await {
+                        Ok(Some(held_back)) => send_update(
+                            &global_update_sender,
+                            &update_sender,
+                            room_id,
+                            held_back.into_update(),
+                        ),
+                        Ok(None) => {}
+                        Err(err) => warn!("error when looking for a held back request: {err}"),
+                    }
+
                     // Wait for an explicit wakeup.
                     notifier.notified().await;
                     continue;
@@ -1416,6 +1455,29 @@ impl RoomSendQueue {
         }
     }
 
+    /// If the given request blocks the queue, mark the requests waiting behind
+    /// it as wedged too if they're older than the limit, see
+    /// [`SendQueue::set_max_waiting_age`].
+    ///
+    /// Must be called before the request is retried or aborted. The requests
+    /// that are returned must be passed to [`Self::report_held_back`] after it.
+    async fn hold_back_old_requests(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<Vec<HeldBackRequest>, RoomSendQueueStorageError> {
+        let Some(max_age) = *self.inner.max_waiting_age.lock() else { return Ok(Vec::new()) };
+        self.inner.queue.hold_back_old_requests(transaction_id, max_age).await
+    }
+
+    /// Let observers know about requests that are held back.
+    async fn report_held_back(&self, requests: Vec<HeldBackRequest>) {
+        for request in requests {
+            self.send_update(request.into_update());
+            // There may be more of them than fit into the channel.
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Clear a request's wedged status and wake the queue up so it's tried
     /// again.
     async fn unwedge_request(
@@ -1515,6 +1577,9 @@ struct RoomSendQueueInner {
     /// running off the network)?
     locally_enabled: Arc<AtomicBool>,
 
+    /// See [`SendQueue::set_max_waiting_age`].
+    max_waiting_age: Arc<SyncMutex<Option<Duration>>>,
+
     /// Handle to the actual sending task. Unused, but kept alive along this
     /// data structure.
     _task: BackgroundTaskHandle,
@@ -1586,6 +1651,61 @@ impl StoreLockGuard {
     }
 }
 
+/// A request that was marked as wedged because it had been waiting for too long
+/// behind one that was.
+struct HeldBackRequest {
+    /// Transaction id that observers know the request by: for an upload, the
+    /// one of the media event.
+    transaction_id: OwnedTransactionId,
+
+    /// The error it was marked with.
+    error: QueueWedgeError,
+}
+
+impl HeldBackRequest {
+    fn into_update(self) -> RoomSendQueueUpdate {
+        RoomSendQueueUpdate::SendError {
+            transaction_id: self.transaction_id,
+            error: Arc::new(self.error.into()),
+            is_recoverable: false,
+        }
+    }
+}
+
+/// What is known, in memory only, about requests affected by
+/// [`SendQueue::set_max_waiting_age`], by the transaction id that observers
+/// know them by.
+#[derive(Default)]
+struct HoldBackState {
+    /// Requests that were retried with their handle, which are not to be held
+    /// back again.
+    retried: HashSet<OwnedTransactionId>,
+
+    /// Requests that are held back, and haven't blocked the queue themselves
+    /// yet.
+    held_back: HashSet<OwnedTransactionId>,
+}
+
+/// The transaction id that observers know a request by: for an upload, the one
+/// of the media event.
+fn observed_transaction_id(request: &QueuedRequest) -> &TransactionId {
+    match &request.kind {
+        QueuedRequestKind::MediaUpload { related_to, .. } => related_to,
+        _ => &request.transaction_id,
+    }
+}
+
+/// Whether `time` is at most `max_age` before `now`, and not after it.
+pub(crate) fn is_recent(
+    time: MilliSecondsSinceUnixEpoch,
+    now: MilliSecondsSinceUnixEpoch,
+    max_age: Duration,
+) -> bool {
+    now.get()
+        .checked_sub(time.get())
+        .is_some_and(|age| Duration::from_millis(age.into()) <= max_age)
+}
+
 #[derive(Clone)]
 struct QueueStorage {
     /// A lock to make sure the state store is only accessed once at a time, to
@@ -1608,6 +1728,9 @@ struct QueueStorage {
     /// others do. Since we access the thumbnails by their index within the
     /// gallery, the vector needs to hold optional usize's.
     thumbnail_file_sizes: Arc<SyncMutex<HashMap<OwnedTransactionId, Vec<Option<usize>>>>>,
+
+    /// Requests affected by [`SendQueue::set_max_waiting_age`].
+    hold_back_state: Arc<SyncMutex<HoldBackState>>,
 }
 
 impl QueueStorage {
@@ -1623,6 +1746,7 @@ impl QueueStorage {
             room_id: room,
             store: StoreLock { client, being_sent: Default::default() },
             thumbnail_file_sizes: Default::default(),
+            hold_back_state: Default::default(),
         }
     }
 
@@ -1751,6 +1875,101 @@ impl QueueStorage {
             .state_store()
             .update_send_queue_request_status(&self.room_id, transaction_id, None)
             .await?)
+    }
+
+    /// If the given request is wedged and blocks the queue, mark those behind
+    /// it that were queued longer ago than `max_age` as wedged too, and return
+    /// them.
+    async fn hold_back_old_requests(
+        &self,
+        transaction_id: &TransactionId,
+        max_age: Duration,
+    ) -> Result<Vec<HeldBackRequest>, RoomSendQueueStorageError> {
+        // Keep the lock until we're done touching the storage.
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+
+        let mut requests = store.load_send_queue_requests(&self.room_id).await?.into_iter();
+        let Some(blocking) = requests.next() else { return Ok(Vec::new()) };
+        if observed_transaction_id(&blocking) != transaction_id {
+            return Ok(Vec::new());
+        }
+        let error = match blocking.error {
+            None => return Ok(Vec::new()),
+            // The details are only about the request that failed, and requests
+            // with a rejected token are retried by themselves.
+            Some(
+                QueueWedgeError::GenericApiError { .. }
+                | QueueWedgeError::ExpiredAccessToken
+                | QueueWedgeError::MissingMediaContent
+                | QueueWedgeError::InvalidMimeType { .. },
+            ) => QueueWedgeError::GenericApiError { msg: String::new() },
+            Some(error) => error,
+        };
+
+        let now = MilliSecondsSinceUnixEpoch::now();
+        let mut held_back = Vec::new();
+
+        for request in requests {
+            let observed_id = observed_transaction_id(&request);
+
+            if request.is_wedged()
+                || matches!(request.kind, QueuedRequestKind::Redaction { .. })
+                || is_recent(request.created_at, now, max_age)
+                || observed_id == transaction_id
+                || self.hold_back_state.lock().retried.contains(observed_id)
+            {
+                continue;
+            }
+
+            store
+                .update_send_queue_request_status(
+                    &self.room_id,
+                    &request.transaction_id,
+                    Some(error.clone()),
+                )
+                .await?;
+
+            self.hold_back_state.lock().held_back.insert(observed_id.to_owned());
+            held_back.push(HeldBackRequest {
+                transaction_id: observed_id.to_owned(),
+                error: error.clone(),
+            });
+        }
+
+        Ok(held_back)
+    }
+
+    /// If a request that was held back is now the one that blocks the queue,
+    /// return it. This happens only once per request.
+    async fn take_blocking_held_back_request(
+        &self,
+    ) -> Result<Option<HeldBackRequest>, RoomSendQueueStorageError> {
+        if self.hold_back_state.lock().held_back.is_empty() {
+            return Ok(None);
+        }
+
+        let guard = self.store.lock().await;
+        let requests =
+            guard.client()?.state_store().load_send_queue_requests(&self.room_id).await?;
+
+        Ok(requests.into_iter().next().and_then(|request| {
+            let transaction_id = observed_transaction_id(&request).to_owned();
+            let error = request.error?;
+            self.hold_back_state
+                .lock()
+                .held_back
+                .remove(&transaction_id)
+                .then_some(HeldBackRequest { transaction_id, error })
+        }))
+    }
+
+    /// Remember that a request was retried with its handle.
+    fn mark_as_retried(&self, transaction_id: &TransactionId) {
+        let mut state = self.hold_back_state.lock();
+        state.held_back.remove(transaction_id);
+        state.retried.insert(transaction_id.to_owned());
     }
 
     /// The transaction ids of the requests that were wedged because the
@@ -3250,6 +3469,20 @@ impl SendHandle {
     ) -> Result<bool, RoomSendQueueStorageError> {
         trace!("received an abort request");
 
+        // Nothing may follow by itself that's too old for it, so do this before
+        // the queue can go on.
+        let held_back = self.room.hold_back_old_requests(&self.transaction_id).await?;
+        let result = self.abort_request(reason).await;
+        self.room.report_held_back(held_back).await;
+        result
+    }
+
+    /// Implementation of [`Self::abort_with_reason`], without holding back what
+    /// waits behind the request.
+    async fn abort_request(
+        &self,
+        reason: Option<String>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
         let queue = &self.room.inner.queue;
 
         for handles in &self.media_handles {
@@ -3320,9 +3553,22 @@ impl SendHandle {
 
         let serializable = SerializableEventContent::from_raw(new_content, event_type);
 
-        if let Some(new_content) =
-            self.room.inner.queue.replace_event(&self.transaction_id, serializable).await?
-        {
+        // An edit unwedges the event, so what waits behind it could follow.
+        let held_back = self.room.hold_back_old_requests(&self.transaction_id).await?;
+        let replaced =
+            self.room.inner.queue.replace_event(&self.transaction_id, serializable).await;
+        let result = self.after_edit(replaced);
+        self.room.report_held_back(held_back).await;
+        result
+    }
+
+    /// Wake up the queue and let observers know, if an edit replaced the
+    /// content of the local echo.
+    fn after_edit(
+        &self,
+        replaced: Result<Option<SerializableEventContent>, RoomSendQueueStorageError>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        if let Some(new_content) = replaced? {
             trace!("successful edit");
 
             // Wake up the queue, in case the room was asleep before the edit.
@@ -3374,34 +3620,42 @@ impl SendHandle {
         formatted_caption: Option<FormattedBody>,
         mentions: Option<Mentions>,
     ) -> Result<bool, RoomSendQueueStorageError> {
-        if let Some(new_content) = self
+        // An edit can unwedge the event, so what waits behind it could follow.
+        let held_back = self.room.hold_back_old_requests(&self.transaction_id).await?;
+        let replaced = self
             .room
             .inner
             .queue
             .edit_media_caption(&self.transaction_id, caption, formatted_caption, mentions)
-            .await?
-        {
-            trace!("successful edit of media caption");
-
-            // Wake up the queue, in case the room was asleep before the edit.
-            self.room.inner.notifier.notify_one();
-
-            // Propagate a replaced update too.
-            self.room.send_update(RoomSendQueueUpdate::ReplacedLocalEvent {
-                transaction_id: self.transaction_id.clone(),
-                new_content,
-            });
-
-            Ok(true)
-        } else {
-            debug!("local echo doesn't exist anymore, can't edit media caption");
-            Ok(false)
-        }
+            .await;
+        let result = self.after_edit(replaced);
+        self.room.report_held_back(held_back).await;
+        result
     }
 
     /// Unwedge the local echo associated to this [`SendHandle`] and try to
     /// resend it.
+    ///
+    /// What waits behind it follows, up to the age set with
+    /// [`SendQueue::set_max_waiting_age`].
     pub async fn unwedge(&self) -> Result<(), RoomSendQueueError> {
+        // Nothing may follow by itself that's too old for it, so do this before
+        // the queue can go on.
+        let held_back = self
+            .room
+            .hold_back_old_requests(&self.transaction_id)
+            .await
+            .map_err(RoomSendQueueError::StorageError)?;
+        self.room.inner.queue.mark_as_retried(&self.transaction_id);
+
+        let result = self.unwedge_request().await;
+        self.room.report_held_back(held_back).await;
+        result
+    }
+
+    /// Implementation of [`Self::unwedge`], for a retry that nobody asked for:
+    /// without holding back what waits behind the request.
+    pub(crate) async fn unwedge_request(&self) -> Result<(), RoomSendQueueError> {
         let room = &self.room.inner;
 
         // If we have media handles, try to unwedge them.
@@ -3606,7 +3860,7 @@ mod tests {
 
     use super::{
         RoomSendQueueUpdate, build_redaction_event, build_timeline_event,
-        canonicalize_dependent_requests,
+        canonicalize_dependent_requests, is_recent,
     };
     use crate::{
         SessionChange,
@@ -3644,6 +3898,21 @@ mod tests {
         assert_eq!(msg.body(), "edit");
         assert_eq!(res[0].parent_transaction_id, txn);
         assert_eq!(res[0].created_at, created_at);
+    }
+
+    #[test]
+    fn test_is_recent() {
+        let time = |millis: u32| MilliSecondsSinceUnixEpoch(millis.into());
+        let now = time(10_000);
+        let max_age = Duration::from_secs(3);
+
+        assert!(is_recent(now, now, max_age));
+        assert!(is_recent(time(7_000), now, max_age));
+        assert!(!is_recent(time(6_999), now, max_age));
+        assert!(!is_recent(time(0), now, max_age));
+        assert!(is_recent(time(0), now, Duration::MAX));
+        // The clock was set back meanwhile.
+        assert!(!is_recent(time(10_001), now, max_age));
     }
 
     #[async_test]

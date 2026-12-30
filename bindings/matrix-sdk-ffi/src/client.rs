@@ -969,6 +969,16 @@ impl Client {
         self.inner.send_queue().enable_upload_progress(enable);
     }
 
+    /// Limit how old a message may be to follow by itself, once the failed
+    /// message that blocked its room's send queue is retried or removed.
+    ///
+    /// What waits behind that message and was queued longer ago than `max_age`
+    /// is marked as failed too, and must be retried or removed on its own.
+    /// `None`, the default, means that there is no limit.
+    pub fn set_send_queue_max_waiting_age(&self, max_age: Option<Duration>) {
+        self.inner.send_queue().set_max_waiting_age(max_age);
+    }
+
     /// Subscribe to the global send queue update reporter, at the client-wide
     /// level.
     ///

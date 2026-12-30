@@ -8,7 +8,7 @@ use ruma::{DeviceId, MilliSecondsSinceUnixEpoch};
 use super::Encryption;
 use crate::{
     Result,
-    send_queue::{LocalEchoContent, RoomSendQueueError},
+    send_queue::{LocalEchoContent, RoomSendQueueError, is_recent},
 };
 
 /// The outcome of [`Encryption::accept_own_device`].
@@ -120,46 +120,11 @@ impl Encryption {
                 && user_device_map.keys().all(|user| user == user_id)
                 && is_recent(send_handle.created_at, now, max_age)
             {
-                send_handle.unwedge().await?;
+                send_handle.unwedge_request().await?;
                 retried += 1;
             }
         }
 
         Ok(retried)
-    }
-}
-
-/// Whether `time` is at most `max_age` before `now`, and not after it.
-fn is_recent(
-    time: MilliSecondsSinceUnixEpoch,
-    now: MilliSecondsSinceUnixEpoch,
-    max_age: Duration,
-) -> bool {
-    now.get()
-        .checked_sub(time.get())
-        .is_some_and(|age| Duration::from_millis(age.into()) <= max_age)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use ruma::{MilliSecondsSinceUnixEpoch, uint};
-
-    use super::is_recent;
-
-    #[test]
-    fn test_is_recent() {
-        let time = MilliSecondsSinceUnixEpoch;
-        let now = time(uint!(10_000));
-        let max_age = Duration::from_secs(3);
-
-        assert!(is_recent(now, now, max_age));
-        assert!(is_recent(time(uint!(7_000)), now, max_age));
-        assert!(!is_recent(time(uint!(6_999)), now, max_age));
-        assert!(!is_recent(time(uint!(0)), now, max_age));
-        assert!(is_recent(time(uint!(0)), now, Duration::MAX));
-        // The clock was set back meanwhile.
-        assert!(!is_recent(time(uint!(10_001)), now, max_age));
     }
 }
