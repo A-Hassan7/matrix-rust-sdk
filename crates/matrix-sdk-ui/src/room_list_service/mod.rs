@@ -98,7 +98,8 @@ const DEFAULT_REQUIRED_STATE: &[(StateEventType, &str)] = &[
     (StateEventType::MemberHints, ""),
     (StateEventType::SpaceParent, "*"),
     (StateEventType::SpaceChild, "*"),
-    // Required for live location sharing to work - beacon events reference this state.
+    // Required for live location sharing to work - beacon events reference this
+    // state.
     (StateEventType::BeaconInfo, "*"),
     // Required for `Room::retention`/`Room::effective_retention` (MSC1763) to
     // see room-level retention overrides.
@@ -262,7 +263,8 @@ impl RoomListService {
                             | State::Error { .. }
                             | State::Terminated { .. } => PollTimeout::Some(0),
 
-                            // Otherwise we want long-polling if the list is fully-loaded.
+                            // Otherwise we want long-polling if the list is
+                            // fully-loaded.
                             State::Running => {
                                 if request_generator.is_fully_loaded() {
                                     // Long-polling.
@@ -281,6 +283,16 @@ impl RoomListService {
             .await
             .map(Arc::new)
             .map_err(Error::SlidingSync)?;
+
+        // Compute the latest events of all the rooms, not only of the ones the
+        // user looks at: the room list is sorted by them.
+        if let Some(latest_events) = client.latest_events().await {
+            for room in client.joined_rooms() {
+                if let Err(error) = latest_events.listen_to_room(room.room_id()).await {
+                    error!(room_id = ?room.room_id(), ?error, "Failed to listen to the latest event for this room");
+                }
+            }
+        }
 
         Ok(Self { client, sliding_sync, state_machine })
     }
@@ -616,12 +628,21 @@ pub enum SyncIndicator {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, pin::pin};
+    use std::{future::ready, pin::pin, sync::Arc, time::Duration};
 
     use futures_util::StreamExt;
-    use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer};
-    use matrix_sdk_test::{TestError, async_test};
-    use ruma::{api::client::sync::sync_events::msc4186, assign, uint};
+    use matrix_sdk::{
+        SlidingSyncMode, config::StoreConfig, cross_process_lock::CrossProcessLockConfig,
+        test_utils::mocks::MatrixMockServer,
+    };
+    use matrix_sdk_base::{
+        event_cache::store::{EventCacheStore as _, MemoryStore as EventCacheMemoryStore},
+        linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
+        store::MemoryStore,
+    };
+    use matrix_sdk_test::{TestError, async_test, event_factory::EventFactory};
+    use ruma::{api::client::sync::sync_events::msc4186, assign, event_id, room_id, uint, user_id};
+    use tokio::time::{sleep, timeout};
 
     use super::{ALL_ROOMS_LIST_NAME, Error, RoomListService, State};
 
@@ -694,6 +715,86 @@ mod tests {
 
         // State is `Error`, as a regular session expiration would generate!
         assert_eq!(room_list.state_machine.get(), State::Error { from: Box::new(State::Running) });
+
+        Ok(())
+    }
+
+    /// The latest event of a room is computed at the start, without the user
+    /// looking at the room and without an update of it.
+    #[async_test]
+    async fn test_latest_events_are_computed_at_the_start() -> Result<(), Error> {
+        let room_id = room_id!("!r0:bar.org");
+        let server = MatrixMockServer::new().await;
+        let state_store = Arc::new(MemoryStore::new());
+
+        // The room is known, but it has no latest event yet.
+        {
+            let state_store = state_store.clone();
+            let client = server
+                .client_builder()
+                .on_builder(|builder| {
+                    builder.with_event_cache(false).store_config(
+                        StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                            .state_store(state_store),
+                    )
+                })
+                .build()
+                .await;
+            server.sync_joined_room(&client, room_id).await;
+        }
+
+        // It has a message.
+        let event_cache_store = EventCacheMemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![
+                            EventFactory::new()
+                                .room(room_id)
+                                .sender(user_id!("@alice:bar.org"))
+                                .text_msg("hello")
+                                .event_id(event_id!("$ev0"))
+                                .into_event(),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                        .state_store(state_store)
+                        .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+        client.event_cache().unwrap();
+        let room = client.get_room(room_id).unwrap();
+        assert!(room.latest_event().is_none());
+
+        let _room_list = RoomListService::new(client).await?;
+
+        timeout(Duration::from_secs(5), async {
+            while room.latest_event().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the latest event should have been computed");
+        assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$ev0")));
 
         Ok(())
     }

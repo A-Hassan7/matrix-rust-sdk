@@ -1510,11 +1510,11 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
         },
     };
 
-    // Assert the dynamic entries. It's pushed on the front because rooms are
-    // sorted by recency.
+    // Assert the dynamic entries. No room has a latest event, so they are
+    // sorted by name.
     assert_entries_batch! {
         [dynamic_entries_stream]
-        push front [ "!r1:bar.org" ];
+        push back [ "!r1:bar.org" ];
         push front [ "!r4:bar.org" ];
         end;
     };
@@ -1522,7 +1522,7 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
     // by room: one `set` per room.
     assert_entries_batch! {
         [dynamic_entries_stream]
-        set [ 1 ] [ "!r1:bar.org" ];
+        set [ 2 ] [ "!r1:bar.org" ];
         set [ 0 ] [ "!r4:bar.org" ];
         end;
     };
@@ -1625,7 +1625,7 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
     assert_entries_batch! {
         [dynamic_entries_stream]
         // Receive a `reset` again because the filter has been reset.
-        reset [ "!r6:bar.org", "!r3:bar.org", "!r2:bar.org" ];
+        reset [ "!r3:bar.org", "!r2:bar.org", "!r6:bar.org" ];
         end;
     };
     assert_pending!(dynamic_entries_stream);
@@ -1649,11 +1649,11 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
         [dynamic_entries_stream]
         // Receive a `reset` again because the filter has been reset.
         reset [
-            "!r7:bar.org",
-            "!r6:bar.org",
-            "!r5:bar.org",
-            "!r4:bar.org",
-            "!r3:bar.org",
+            "!r3:bar.org", // Helios live
+            "!r2:bar.org", // Hello
+            "!r7:bar.org", // Matrix Baraka
+            "!r5:bar.org", // Matrix Barracuda Room
+            "!r4:bar.org", // Matrix Baz
             // Stop! The page is full :-).
         ];
         end;
@@ -1668,9 +1668,9 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
         [dynamic_entries_stream]
         // Receive the next values.
         append [
-            "!r2:bar.org",
-            "!r1:bar.org",
-            "!r0:bar.org",
+            "!r0:bar.org", // Matrix Foobar
+            "!r1:bar.org", // Matrix Foobaz
+            "!r6:bar.org", // Matrix is real as hell
         ];
         end;
     };
@@ -1732,11 +1732,11 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
     };
 
     // Assert the dynamic entries. `!r0:bar.org` has a new state event. The room
-    // must move in the room list because it has the highest recency.
+    // must move in the room list because of its new name.
     assert_entries_batch! {
         [dynamic_entries_stream]
         pop back;
-        push front [ "!r0:bar.org" ];
+        insert [ 2 ] [ "!r0:bar.org" ];
         end;
     };
     assert_pending!(dynamic_entries_stream);
@@ -1749,9 +1749,9 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
         [dynamic_entries_stream]
         // Receive the next values.
         append [
-            "!r3:bar.org",
-            "!r2:bar.org",
+            "!r4:bar.org",
             "!r1:bar.org",
+            "!r6:bar.org",
         ];
         end;
     };
@@ -1826,14 +1826,50 @@ async fn test_room_sorting() -> Result<(), Error> {
                 "!r2:bar.org": {
                     "initial": true,
                     "bump_stamp": 1,
+                    "required_state": [
+                        {
+                            "content": {
+                                "name": "Ccc"
+                            },
+                            "sender": "@example:bar.org",
+                            "state_key": "",
+                            "type": "m.room.name",
+                            "event_id": "$s2",
+                            "origin_server_ts": 3,
+                        },
+                    ],
                 },
                 "!r3:bar.org": {
                     "initial": true,
                     "bump_stamp": 4,
+                    "required_state": [
+                        {
+                            "content": {
+                                "name": "Ddd"
+                            },
+                            "sender": "@example:bar.org",
+                            "state_key": "",
+                            "type": "m.room.name",
+                            "event_id": "$s3",
+                            "origin_server_ts": 3,
+                        },
+                    ],
                 },
                 "!r4:bar.org": {
                     "initial": true,
                     "bump_stamp": 5,
+                    "required_state": [
+                        {
+                            "content": {
+                                "name": "Eee"
+                            },
+                            "sender": "@example:bar.org",
+                            "state_key": "",
+                            "type": "m.room.name",
+                            "event_id": "$s4",
+                            "origin_server_ts": 3,
+                        },
+                    ],
                 },
             },
         },
@@ -1846,28 +1882,29 @@ async fn test_room_sorting() -> Result<(), Error> {
     // Now, let's define a filter.
     dynamic_entries.set_filter(Box::new(new_filter_non_left()));
 
-    // Assert rooms are sorted by recency and by name!
+    // No room has a latest event: they are sorted by name, whatever their
+    // recency is.
     assert_entries_batch! {
         [stream]
         reset [
-            "!r4:bar.org", // recency of 5
-            "!r3:bar.org", // recency of 4
-            "!r1:bar.org", // recency of 3, but name comes before `!r0`
-            "!r0:bar.org", // recency of 3, but name comes after `!r1`
-            "!r2:bar.org", // recency of 1
+            "!r1:bar.org", // Aaa
+            "!r0:bar.org", // Bbb
+            "!r2:bar.org", // Ccc
+            "!r3:bar.org", // Ddd
+            "!r4:bar.org", // Eee
         ];
         end;
     };
 
     // Now we have:
     //
-    // | index | room ID | recency | name |
-    // |-------|---------|---------|------|
-    // | 0     | !r4     | 5       |      |
-    // | 1     | !r3     | 4       |      |
-    // | 2     | !r1     | 3       | Aaa  |
-    // | 3     | !r0     | 3       | Bbb  |
-    // | 4     | !r2     | 1       |      |
+    // | index | room ID | recency | timestamp | name |
+    // |-------|---------|---------|-----------|------|
+    // | 0     | !r1     | 3       |           | Aaa  |
+    // | 1     | !r0     | 3       |           | Bbb  |
+    // | 2     | !r2     | 1       |           | Ccc  |
+    // | 3     | !r3     | 4       |           | Ddd  |
+    // | 4     | !r4     | 5       |           | Eee  |
 
     assert_pending!(stream);
 
@@ -1933,39 +1970,31 @@ async fn test_room_sorting() -> Result<(), Error> {
         },
     };
 
-    // Assert rooms are moving because their recency (based on the latest event)
-    // have changed. The room info notable updates are drained in one batch,
-    // and deduplicated by room: the read receipt updates of `!r0`, `!r1` and
-    // `!r2` are folded into their moves.
+    // Assert rooms are moving because they have a latest event now. The room
+    // info notable updates are drained in one batch, and deduplicated by room:
+    // the read receipt updates of `!r0`, `!r1` and `!r2` are folded into their
+    // moves.
     //
-    // `!r4` and `!r3` have no latest event: they get a timestamp back-filled
-    // from `!r1` (the smallest timestamp among the rooms above them), and
-    // are updated in the same batch. They are re-inserted one after the other,
-    // and end up below `!r1` thanks to their smaller recency stamps.
+    // `!r3` and `!r4` have no latest event: they stay below.
     assert_entries_batch! {
         [stream]
-        remove [ 3 ];
+        remove [ 1 ];
         push front [ "!r0:bar.org" ];
-        remove [ 3 ];
-        insert [ 1 ] [ "!r1:bar.org" ];
-        remove [ 4 ];
+        set [ 1 ] [ "!r1:bar.org" ];
+        remove [ 2 ];
         push front [ "!r2:bar.org" ];
-        remove [ 4 ];
-        insert [ 3 ] [ "!r3:bar.org" ];
-        remove [ 4 ];
-        insert [ 3 ] [ "!r4:bar.org" ];
         end;
     };
 
     // Now we have:
     //
-    // | index | room ID | recency | timestamp      | name |
-    // |-------|---------|---------|----------------|------|
-    // | 0     | !r2     | 9       | 9              |      |
-    // | 1     | !r0     | 7       | 7              | Bbb  |
-    // | 2     | !r1     | 6       | 6              | Aaa  |
-    // | 3     | !r4     | 5       | 6 (backfilled) |      |
-    // | 4     | !r3     | 4       | 6 (backfilled) |      |
+    // | index | room ID | recency | timestamp | name |
+    // |-------|---------|---------|-----------|------|
+    // | 0     | !r2     | 9       | 9         | Ccc  |
+    // | 1     | !r0     | 7       | 7         | Bbb  |
+    // | 2     | !r1     | 6       | 6         | Aaa  |
+    // | 3     | !r3     | 4       |           | Ddd  |
+    // | 4     | !r4     | 5       |           | Eee  |
 
     assert_pending!(stream);
 
@@ -2026,24 +2055,13 @@ async fn test_room_sorting() -> Result<(), Error> {
         end;
     };
 
-    // Now we have:
-    //
-    // | index | room ID | recency | name |
-    // |-------|---------|---------|------|
-    // | 0     | !r2     | 9       |      |
-    // | 1     | !r6     | 8       |      |
-    // | 2     | !r0     | 7       | Bbb  |
-    // | 3     | !r1     | 6       | Aaa  |
-    // | 4     | !r4     | 5       |      |
-    // | 5     | !r3     | 4       |      |
-
     // All the remaining updates (`!r3`'s new bump stamp and latest event,
     // `!r6`'s name, latest event and read receipts) are drained and
     // deduplicated into ONE batch: `!r3` moves to the front, `!r6` is refreshed
     // in place.
     assert_entries_batch! {
         [stream]
-        remove [ 5 ];
+        remove [ 4 ];
         push front [ "!r3:bar.org" ];
         set [ 2 ] [ "!r6:bar.org" ];
         end;
@@ -2051,14 +2069,14 @@ async fn test_room_sorting() -> Result<(), Error> {
 
     // Now we have:
     //
-    // | index | room ID | recency | name |
-    // |-------|---------|---------|------|
-    // | 0     | !r3     | 10      |      |
-    // | 1     | !r2     | 9       |      |
-    // | 2     | !r6     | 8       |      |
-    // | 3     | !r0     | 7       | Bbb  |
-    // | 4     | !r1     | 6       | Aaa  |
-    // | 5     | !r4     | 5       |      |
+    // | index | room ID | recency | timestamp | name |
+    // |-------|---------|---------|-----------|------|
+    // | 0     | !r3     | 10      | 10        | Ddd  |
+    // | 1     | !r2     | 9       | 9         | Ccc  |
+    // | 2     | !r6     | 8       | 8         |      |
+    // | 3     | !r0     | 7       | 7         | Bbb  |
+    // | 4     | !r1     | 6       | 6         | Aaa  |
+    // | 5     | !r4     | 5       |           | Eee  |
 
     assert_pending!(stream);
 

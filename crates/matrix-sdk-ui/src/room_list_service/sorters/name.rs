@@ -22,12 +22,20 @@ type Names =
 fn cmp(names: Names, left: &RoomListItem, right: &RoomListItem) -> Ordering {
     let (left_name, right_name) = names(left, right);
 
-    left_name.cmp(&right_name)
+    match (left_name, right_name) {
+        (Some(left_name), Some(right_name)) => left_name
+            .chars()
+            .flat_map(char::to_lowercase)
+            .cmp(right_name.chars().flat_map(char::to_lowercase))
+            // Same name, but not the same case. Keep the order stable.
+            .then_with(|| left_name.cmp(right_name)),
+        _ => left_name.cmp(&right_name),
+    }
 }
 
 /// Create a new sorter that will sort two [`RoomListItem`] by name, i.e. by
 /// comparing their display names. A lexicographically ordering is applied, i.e.
-/// "a" < "b".
+/// "a" < "b", ignoring the case, i.e. "a" < "B" < "c".
 pub fn new_sorter() -> impl Sorter {
     fn names<'a, 'b>(
         left: &'a RoomListItem,
@@ -66,6 +74,26 @@ mod tests {
         {
             assert_eq!(
                 cmp(|_left, _right| (Some("Bar"), Some("Baz")), &room_a, &room_b),
+                Ordering::Less
+            );
+        }
+
+        // The case doesn't matter…
+        {
+            assert_eq!(
+                cmp(|_left, _right| (Some("Foo"), Some("baz")), &room_a, &room_b),
+                Ordering::Greater
+            );
+            assert_eq!(
+                cmp(|_left, _right| (Some("bar"), Some("Baz")), &room_a, &room_b),
+                Ordering::Less
+            );
+        }
+
+        // … unless it's the only difference.
+        {
+            assert_eq!(
+                cmp(|_left, _right| (Some("Baz"), Some("baz")), &room_a, &room_b),
                 Ordering::Less
             );
         }
