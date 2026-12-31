@@ -63,7 +63,10 @@ use super::{
 };
 #[cfg(feature = "e2e-encryption")]
 use crate::event_cache::redecryptor;
-use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
+use crate::{
+    event_cache::caches::room::LinkedChunkUpdateSender, latest_events::MessageFilter,
+    room::WeakRoom,
+};
 
 pub struct RoomEventCacheState {
     /// Whether thread support has been enabled for the event cache.
@@ -727,7 +730,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
+        let event_filter = RoomReadReceiptEventFilter::new(
+            &self.state,
+            MessageFilter::for_room(&room),
+            client.state_store(),
+        );
 
         compute_unread_counts(
             &self.state.own_user_id,

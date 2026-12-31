@@ -132,7 +132,7 @@ use super::{
     },
     event_linked_chunk::EventLinkedChunk,
 };
-use crate::event_cache::caches::pagination::BackPaginationOutcome;
+use crate::{event_cache::caches::pagination::BackPaginationOutcome, latest_events::MessageFilter};
 
 /// Number of paginations allowed per read-receipt request: the safety net for a
 /// receipt target that never surfaces.
@@ -298,6 +298,13 @@ pub trait EventFilter {
     /// Decide whether an event is a candidate for a read receipt.
     fn filter(&self, event: &TimelineEvent) -> bool;
 
+    /// Decide whether an event can count as an unread message.
+    ///
+    /// An event that can't is still a candidate for a read receipt.
+    fn can_be_unread(&self, _event: &TimelineEvent) -> bool {
+        true
+    }
+
     /// Check whether a given [`ReceiptThread`] is valid, i.e. matches our
     /// expectation of possible `ReceiptThread` for `Self`.
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool;
@@ -318,6 +325,9 @@ pub struct RoomReadReceiptEventFilter<'cache> {
     /// Whether thread support is enabled.
     with_threading_support: bool,
 
+    /// Tells notices about the conversation from messages.
+    message_filter: MessageFilter,
+
     /// The state store to access stored receipt events.
     state_store: &'cache DynStateStore,
 }
@@ -326,11 +336,13 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
     /// Construct a new [`ReadReceiptsForRoom`].
     pub fn new(
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
+        message_filter: MessageFilter,
         state_store: &'cache DynStateStore,
     ) -> Self {
         Self {
             room_id: &room_event_cache_state.room_id,
             with_threading_support: room_event_cache_state.enabled_thread_support,
+            message_filter,
             state_store,
         }
     }
@@ -346,6 +358,10 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // contains all events, including in-thread events. We need to filter
         // them!
         (self.with_threading_support && extract_thread_root(event.raw()).is_some()).not()
+    }
+
+    fn can_be_unread(&self, event: &TimelineEvent) -> bool {
+        self.message_filter.is_ignored_notice(event.raw()).not()
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -632,9 +648,12 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.find_and_process_events(
             &event_id,
             user_id,
-            linked_chunk
-                .revents()
-                .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event)),
+            linked_chunk.revents().map(|(_pos, event)| event).filter(|event| {
+                event_filter.filter(event)
+                    // The event of the receipt marks where to stop.
+                    && (event_filter.can_be_unread(event)
+                        || event.event_id() == Some(event_id.as_ref()))
+            }),
         );
 
         debug!(?read_receipts, "after finding a better receipt");
@@ -665,7 +684,8 @@ pub(crate) async fn compute_unread_counts<T>(
 
     for event in linked_chunk
         .events()
-        .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event))
+        .map(|(_pos, event)| event)
+        .filter(|event| event_filter.filter(event) && event_filter.can_be_unread(event))
     {
         read_receipts.process_event(event, user_id);
     }
@@ -810,23 +830,26 @@ mod tests {
 
     use matrix_sdk_base::{read_receipts::ReadReceipts, store::MemoryStore};
     use matrix_sdk_common::{deserialized_responses::TimelineEvent, ring_buffer::RingBuffer};
-    use matrix_sdk_test::{TestRoom, User, event_factory::EventFactory};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
     use ruma::{
         EventId, MilliSecondsSinceUnixEpoch, event_id,
         events::{
             receipt::{Receipt, ReceiptThread, ReceiptType},
             room::{member::MembershipState, message::MessageType},
         },
-        owned_event_id,
+        owned_event_id, owned_user_id,
         push::{Action, HighlightTweakValue, Tweak},
     };
 
     use super::{
         EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
-        marks_as_unread, select_best_receipt, stop_on_event_ids,
+        compute_unread_counts, marks_as_unread, select_best_receipt, stop_on_event_ids,
     };
-    use crate::event_cache::caches::{
-        event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
+    use crate::{
+        event_cache::caches::{
+            event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
+        },
+        latest_events::MessageFilter,
     };
 
     /// `stop_on_event_ids` breaks as soon as one of its target ids is loaded;
@@ -1195,6 +1218,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: true,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1254,6 +1278,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1304,6 +1329,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1348,6 +1374,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1397,6 +1424,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1447,6 +1475,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1495,6 +1524,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1550,6 +1580,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            message_filter: MessageFilter::default(),
             state_store: &state_store,
         };
 
@@ -1596,5 +1627,59 @@ mod tests {
         let receipt_event_content = maybe.into_inner().unwrap();
         assert_eq!(receipt_event_content.len(), 1);
         assert!(receipt_event_content.contains_key(event_id!("$ev")));
+    }
+
+    /// A notice of a service member isn't an unread message, but a receipt can
+    /// point at it.
+    #[async_test]
+    async fn test_compute_unread_counts_skips_a_notice_of_a_service_member() {
+        let own_alice = User::Alice;
+        let bot = owned_user_id!("@bot:example.org");
+        let f = EventFactory::new().default_room();
+        let state_store = MemoryStore::new();
+
+        let event_filter = RoomReadReceiptEventFilter {
+            room_id: TestRoom::Default.into(),
+            with_threading_support: false,
+            message_filter: MessageFilter::new([bot.clone()].into(), None),
+            state_store: &state_store,
+        };
+
+        let mut linked_chunk = EventLinkedChunk::new();
+        linked_chunk.push_events([
+            f.text_msg("1").sender(User::Bob).event_id(event_id!("$1")).into_event(),
+            f.notice("2").sender(&bot).event_id(event_id!("$2")).into_event(),
+            f.text_msg("3").sender(User::Bob).event_id(event_id!("$3")).into_event(),
+            f.notice("4").sender(&bot).event_id(event_id!("$4")).into_event(),
+        ]);
+
+        // Without a receipt.
+        let mut receipts = ReadReceipts::default();
+        compute_unread_counts(
+            own_alice.into(),
+            None,
+            &linked_chunk,
+            &event_filter,
+            &mut receipts,
+            None,
+        )
+        .await;
+        assert_eq!(receipts.num_unread, 2);
+
+        // With one on the first notice.
+        let receipt_event = f
+            .read_receipts()
+            .add(event_id!("$2"), own_alice, ReceiptType::Read, ReceiptThread::Unthreaded)
+            .into_content();
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&receipt_event),
+            &linked_chunk,
+            &event_filter,
+            &mut receipts,
+            None,
+        )
+        .await;
+        assert_eq!(receipts.num_unread, 1);
     }
 }
