@@ -685,7 +685,7 @@ impl RoomInfo {
     #[doc(hidden)] // used by store tests, otherwise it would be pub(crate)
     pub fn new(room_id: &RoomId, room_state: RoomState) -> Self {
         Self {
-            data_format_version: 1,
+            data_format_version: 2,
             room_id: room_id.into(),
             room_state,
             notification_counts: Default::default(),
@@ -1360,6 +1360,28 @@ impl RoomInfo {
             migrated = true;
         }
 
+        if self.data_format_version < 2 {
+            info!("Migrating room info to version 2");
+
+            // latest_event_value
+            //
+            // Which events are suitable has changed: a stored one may not be
+            // anymore. It is computed again from the stored events. An event
+            // that is being sent can't be, so it stays.
+            let must_be_erased = match self.latest_event_value {
+                LatestEventValue::Remote(_) => true,
+                LatestEventValue::RemoteInvite { .. } => self.room_state != RoomState::Invited,
+                _ => false,
+            };
+
+            if must_be_erased {
+                self.latest_event_value = LatestEventValue::None;
+            }
+
+            self.data_format_version = 2;
+            migrated = true;
+        }
+
         migrated
     }
 
@@ -1525,17 +1547,18 @@ mod tests {
     use matrix_sdk_common::executor::spawn;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        assign,
+        MilliSecondsSinceUnixEpoch, assign, event_id,
         events::{
-            AnyRoomAccountDataEvent,
+            AnyMessageLikeEventContent, AnyRoomAccountDataEvent,
             room::{
-                pinned_events::RoomPinnedEventsEventContent, retention::RoomRetentionEventContent,
+                message::RoomMessageEventContent, pinned_events::RoomPinnedEventsEventContent,
+                retention::RoomRetentionEventContent,
             },
             tag::{TagInfo, TagName, Tags, UserTagName},
         },
         owned_event_id, owned_mxc_uri, owned_user_id, room_id,
         serde::Raw,
-        user_id,
+        uint, user_id,
     };
     use serde_json::json;
     use similar_asserts::assert_eq;
@@ -1547,9 +1570,13 @@ mod tests {
     use crate::{
         RawStateEventWithKeys, Room, RoomDisplayName, RoomHero, RoomInfoNotableUpdateReasons,
         RoomState, StateChanges, StateStore,
+        latest_event::LocalLatestEventValue,
         notification_settings::RoomNotificationMode,
         room::{RoomNotableTags, RoomSummary},
-        store::{IntoStateStore, MemoryStore, RoomLoadSettings, SaveLockedStateStore},
+        store::{
+            IntoStateStore, MemoryStore, RoomLoadSettings, SaveLockedStateStore,
+            SerializableEventContent,
+        },
         sync::UnreadNotificationsCount,
     };
 
@@ -1559,7 +1586,7 @@ mod tests {
         // serialized format for `RoomInfo`.
 
         let info = RoomInfo {
-            data_format_version: 1,
+            data_format_version: 2,
             room_id: room_id!("!gda78o:server.tld").into(),
             room_state: RoomState::Invited,
             notification_counts: UnreadNotificationsCount {
@@ -1592,7 +1619,7 @@ mod tests {
         };
 
         let info_json = json!({
-            "data_format_version": 1,
+            "data_format_version": 2,
             "room_id": "!gda78o:server.tld",
             "room_state": "Invited",
             "notification_counts": {
@@ -1714,14 +1741,14 @@ mod tests {
         // Apply migrations with an empty store.
         assert!(room_info.apply_migrations(store.clone()).await);
 
-        assert_eq!(room_info.data_format_version, 1);
+        assert_eq!(room_info.data_format_version, 2);
         assert!(room_info.base_info.notable_tags.is_empty());
         assert!(room_info.base_info.pinned_events.is_none());
 
         // Applying migrations again has no effect.
         assert!(!room_info.apply_migrations(store.clone()).await);
 
-        assert_eq!(room_info.data_format_version, 1);
+        assert_eq!(room_info.data_format_version, 2);
         assert!(room_info.base_info.notable_tags.is_empty());
         assert!(room_info.base_info.pinned_events.is_none());
 
@@ -1748,13 +1775,57 @@ mod tests {
         room_info.data_format_version = 0;
         assert!(room_info.apply_migrations(store.clone()).await);
 
-        assert_eq!(room_info.data_format_version, 1);
+        assert_eq!(room_info.data_format_version, 2);
         assert!(room_info.base_info.notable_tags.contains(RoomNotableTags::FAVOURITE));
         assert!(room_info.base_info.pinned_events.is_some());
 
-        // Creating a new room info initializes it to version 1.
+        // Creating a new room info initializes it to the latest version.
         let new_room_info = RoomInfo::new(room_id!("!new_room:localhost"), RoomState::Joined);
-        assert_eq!(new_room_info.data_format_version, 1);
+        assert_eq!(new_room_info.data_format_version, 2);
+    }
+
+    #[async_test]
+    async fn test_room_info_migration_of_the_latest_event() {
+        let store = SaveLockedStateStore::new(MemoryStore::new().into_state_store());
+
+        let remote = || {
+            LatestEventValue::Remote(
+                EventFactory::new()
+                    .sender(user_id!("@example:localhost"))
+                    .text_msg("hello")
+                    .event_id(event_id!("$ev0"))
+                    .into_event(),
+            )
+        };
+        let invite = || LatestEventValue::RemoteInvite { event_id: None, inviter: None };
+        let local = || {
+            LatestEventValue::LocalCannotBeSent(LocalLatestEventValue {
+                timestamp: MilliSecondsSinceUnixEpoch(uint!(42)),
+                content: SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+                    RoomMessageEventContent::text_plain("hello"),
+                ))
+                .unwrap(),
+            })
+        };
+
+        for (room_state, value, is_erased) in [
+            (RoomState::Joined, remote(), true),
+            (RoomState::Joined, invite(), true),
+            (RoomState::Invited, invite(), false),
+            (RoomState::Joined, local(), false),
+        ] {
+            let mut room_info = RoomInfo::new(room_id!("!r0:localhost"), room_state);
+            room_info.set_latest_event(value);
+
+            // Nothing to migrate.
+            assert!(!room_info.apply_migrations(store.clone()).await);
+            assert!(!room_info.latest_event_value.is_none());
+
+            room_info.data_format_version = 1;
+            assert!(room_info.apply_migrations(store.clone()).await);
+            assert_eq!(room_info.data_format_version, 2);
+            assert_eq!(room_info.latest_event_value.is_none(), is_erased);
+        }
     }
 
     #[test]
