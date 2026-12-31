@@ -12,12 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::ControlFlow,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use ruma::{EventId, OwnedEventId};
 use tokio::sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
-use tracing::{debug, error, instrument, warn};
+use tracing::{debug, error, instrument, trace, warn};
 
 use super::{
     LatestEvent, MessageFilter, filter_timeline_event,
@@ -27,7 +34,7 @@ use crate::{
     Room,
     event_cache::{
         BackPaginationOutcome, EventCache, EventCacheError, RoomEventCache,
-        back_pagination_queue::{self, BackPaginationRequest},
+        back_pagination_queue::{self, BackPaginationLimit, BackPaginationRequest},
     },
     room::WeakRoom,
     send_queue::RoomSendQueueUpdate,
@@ -55,6 +62,7 @@ impl RoomLatestEvents {
                 weak_room,
                 event_cache: event_cache.clone(),
                 room_event_cache: OnceCell::new(),
+                number_of_back_paginations: Default::default(),
             })),
         })
     }
@@ -92,6 +100,10 @@ struct RoomLatestEventsState {
 
     /// The room event cache (lazily-loaded).
     room_event_cache: OnceCell<RoomEventCache>,
+
+    /// The number of requests made to find a latest event in the older history
+    /// of the room, for `LatestEventsConfig::back_pagination_limit`.
+    number_of_back_paginations: Arc<AtomicUsize>,
 
     /// The (weak) room.
     weak_room: WeakRoom,
@@ -190,7 +202,12 @@ impl RoomLatestEventsWriteGuard {
             for_the_room.update_with_event_cache(room_event_cache, &message_filter).await,
             NeedMoreEvents::Yes
         ) {
-            Self::back_paginate_for_candidate(&room, &inner.event_cache, message_filter.clone());
+            Self::back_paginate_for_candidate(
+                &room,
+                &inner.event_cache,
+                message_filter.clone(),
+                inner.number_of_back_paginations.clone(),
+            );
         }
 
         for latest_event in per_thread.values_mut() {
@@ -262,8 +279,8 @@ impl RoomLatestEventsWriteGuard {
     ///
     /// Enqueues a high-priority request on the shared [`BackPaginationQueue`],
     /// with a stop predicate that fires as soon as a freshly loaded batch
-    /// contains a suitable latest-event candidate. No-ops if automatic
-    /// backpagination is disabled.
+    /// contains a suitable latest-event candidate. No-ops if back-pagination
+    /// for latest events is disabled, or if the room has used up its limit.
     ///
     /// Fire-and-forget as the events it loads emit an event cache update which
     /// will trigger a recomputation.
@@ -274,9 +291,27 @@ impl RoomLatestEventsWriteGuard {
         room: &Room,
         event_cache: &EventCache,
         message_filter: MessageFilter,
+        number_of_back_paginations: Arc<AtomicUsize>,
     ) {
-        let Some(queue) = event_cache.back_pagination_queue() else {
+        let Some(queue) = event_cache.latest_event_back_pagination_queue() else {
             return;
+        };
+
+        // The limit holds for all the requests of the room together: every
+        // batch without a candidate leads to a recomputation, which would
+        // otherwise start all over again.
+        let limit = match room.client.inner.latest_events_config.back_pagination_limit {
+            Some(limit) => {
+                let left = limit.saturating_sub(number_of_back_paginations.load(Ordering::Relaxed));
+
+                if left == 0 {
+                    trace!("the room has reached its limit of requests for latest events");
+                    return;
+                }
+
+                BackPaginationLimit::NetworkOnly(left)
+            }
+            None => BackPaginationLimit::Unbounded,
         };
 
         // This filters each batch to spot a candidate and `Builder::new_remote`
@@ -285,6 +320,10 @@ impl RoomLatestEventsWriteGuard {
         // newer than it and a stop condition only ever sees the batch it just
         // loaded.
         let stop = move |outcome: &BackPaginationOutcome| {
+            if outcome.from_network {
+                number_of_back_paginations.fetch_add(1, Ordering::Relaxed);
+            }
+
             let found = outcome
                 .events
                 .iter()
@@ -300,7 +339,7 @@ impl RoomLatestEventsWriteGuard {
             priority: back_pagination_queue::Priority::High,
             stop: Box::new(stop),
             batch_size: back_pagination_queue::BATCH_SIZE,
-            limit: back_pagination_queue::BackPaginationLimit::Unbounded,
+            limit,
         }) {
             // Nobody awaits the result, so detach the handle to let the request
             // run to completion instead of cancelling it on drop.
@@ -680,6 +719,76 @@ mod tests {
             Some(event_id!("$edit")),
             "the edit didn't become the latest event"
         );
+    }
+
+    /// With a limit, a room is back-paginated without the other automatic
+    /// back-paginations, and never gets more requests than that, however often
+    /// its latest event is computed.
+    #[async_test]
+    async fn test_update_with_event_cache_backfills_up_to_the_limit() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.with_latest_event_back_pagination_limit(3))
+            .build()
+            .await;
+        let event_cache = client.event_cache().unwrap();
+        assert!(event_cache.back_pagination_queue().is_none());
+
+        // There is always more history, and never a message in it.
+        for nth in 0..3 {
+            server
+                .mock_room_messages()
+                .match_from(&format!("token{nth}"))
+                .ok(RoomMessagesResponseTemplate::default()
+                    .end_token(format!("token{}", nth + 1))
+                    .events(vec![
+                        f.room_topic("topic")
+                            .event_id(EventId::parse(format!("$topic{nth}")).unwrap()),
+                    ]))
+                .mock_once()
+                .mount()
+                .await;
+        }
+        server
+            .mock_room_messages()
+            .match_from("token3")
+            .ok(RoomMessagesResponseTemplate::default())
+            .never()
+            .mount()
+            .await;
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("token0")
+                    .add_timeline_event(f.room_name("name").event_id(event_id!("$name"))),
+            )
+            .await;
+
+        // The sync made it listen to the room, with this limit.
+        let registered_rooms = &client.latest_events().await.unwrap().state.registered_rooms;
+
+        // Compute it often enough, including while the requests are running.
+        for _ in 0..30 {
+            let rooms = registered_rooms.rooms.read().await;
+            rooms.get(room_id).unwrap().write().await.update_with_event_cache().await;
+            drop(rooms);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let rooms = registered_rooms.rooms.read().await;
+        assert_matches!(
+            rooms.get(room_id).unwrap().read().await.for_room().get().await,
+            LatestEventValue::None
+        );
+
+        // The mocks check the number of requests.
     }
 
     /// A left room isn't back-paginated for a latest-event candidate.

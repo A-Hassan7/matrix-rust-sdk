@@ -277,7 +277,9 @@ impl EventCacheDropHandles {
             )
             .abort_on_drop();
 
-        if event_cache_inner.enable_automatic_back_pagination {
+        if event_cache_inner.enable_automatic_back_pagination
+            || event_cache_inner.enable_latest_event_back_pagination
+        {
             // Deferred initialization of the shared back-pagination queue.
             trace!("spawning the back-pagination queue");
             let max_concurrent = event_cache_config.max_concurrent_back_paginations;
@@ -362,6 +364,7 @@ impl EventCache {
         client: &Arc<ClientInner>,
         event_cache_store: EventCacheStoreLock,
         enable_automatic_back_pagination: bool,
+        enable_latest_event_back_pagination: bool,
     ) -> Self {
         let (generic_update_sender, _) = channel(128);
         #[cfg(feature = "experimental-search")]
@@ -393,6 +396,7 @@ impl EventCache {
             #[cfg(feature = "e2e-encryption")]
             redecryption_channels,
             enable_automatic_back_pagination,
+            enable_latest_event_back_pagination,
             back_pagination_queue: OnceLock::new(),
             thread_subscriber_sender,
         });
@@ -619,6 +623,15 @@ impl EventCache {
     ///
     /// [`ClientBuilder::with_enable_automatic_back_pagination`]: crate::ClientBuilder::with_enable_automatic_back_pagination
     pub fn back_pagination_queue(&self) -> Option<BackPaginationQueue> {
+        self.inner.automatic_back_pagination_queue()
+    }
+
+    /// Returns the shared [`BackPaginationQueue`] for finding latest events,
+    /// which can also be enabled on its own with
+    /// [`ClientBuilder::with_latest_event_back_pagination_limit`].
+    ///
+    /// [`ClientBuilder::with_latest_event_back_pagination_limit`]: crate::ClientBuilder::with_latest_event_back_pagination_limit
+    pub(crate) fn latest_event_back_pagination_queue(&self) -> Option<BackPaginationQueue> {
         self.inner.back_pagination_queue.get().cloned()
     }
 }
@@ -722,14 +735,27 @@ struct EventCacheInner {
     /// [`ClientBuilder::with_enable_automatic_back_pagination`]: crate::ClientBuilder::with_enable_automatic_back_pagination
     enable_automatic_back_pagination: bool,
 
+    /// Whether to spawn the [`BackPaginationQueue`] for finding latest events,
+    /// even if `enable_automatic_back_pagination` is not set.
+    enable_latest_event_back_pagination: bool,
+
     /// State for the automatic pagination mechanism.
     ///
     /// Deferred initialization: spawned at subscription time, if
-    /// `enable_automatic_back_pagination` is set.
+    /// `enable_automatic_back_pagination` or
+    /// `enable_latest_event_back_pagination` is set.
     back_pagination_queue: OnceLock<BackPaginationQueue>,
 }
 
 impl EventCacheInner {
+    /// The shared [`BackPaginationQueue`], if it may be used for everything,
+    /// and not only for finding latest events.
+    fn automatic_back_pagination_queue(&self) -> Option<BackPaginationQueue> {
+        self.enable_automatic_back_pagination
+            .then(|| self.back_pagination_queue.get().cloned())
+            .flatten()
+    }
+
     fn client(&self) -> Result<Client> {
         self.client.get().ok_or(EventCacheError::ClientDropped)
     }
@@ -858,7 +884,7 @@ impl EventCacheInner {
                     self.linked_chunk_update_sender.clone(),
                     self.auto_shrink_sender.clone(),
                     &self.state,
-                    self.back_pagination_queue.get().cloned(),
+                    self.automatic_back_pagination_queue(),
                 )
                 .await?;
 

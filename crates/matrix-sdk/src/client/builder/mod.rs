@@ -598,6 +598,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Back-paginate a room's history in the background to find its latest
+    /// event, if there is none in the events that are known, with at most
+    /// `limit` requests per room for as long as the [`Client`] lives.
+    ///
+    /// Contrary to [`Self::with_enable_automatic_back_pagination`], it doesn't
+    /// enable the other uses of automatic back-pagination. If both are set, the
+    /// limit applies to finding latest events.
+    ///
+    /// Not set by default.
+    pub fn with_latest_event_back_pagination_limit(mut self, limit: usize) -> Self {
+        self.latest_events_config.back_pagination_limit = Some(limit);
+        self
+    }
+
     /// Set message types that only count as messages, for the latest event of a
     /// room and for its number of unread messages, if they are listed.
     ///

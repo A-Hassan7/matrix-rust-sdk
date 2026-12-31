@@ -161,6 +161,7 @@ pub struct ClientBuilder {
     enable_share_history_on_invite: bool,
     disable_well_known_lookup: bool,
     enable_automatic_back_pagination: bool,
+    latest_event_back_pagination_limit: Option<u32>,
     restricted_message_types: Option<RestrictedMessageTypes>,
     request_config: Option<RequestConfig>,
     #[cfg(feature = "experimental-search")]
@@ -213,6 +214,7 @@ impl ClientBuilder {
             enable_share_history_on_invite: false,
             disable_well_known_lookup: false,
             enable_automatic_back_pagination: false,
+            latest_event_back_pagination_limit: None,
             restricted_message_types: None,
             request_config: Default::default(),
             threading_support: ThreadingSupport::Disabled,
@@ -456,6 +458,16 @@ impl ClientBuilder {
         Arc::new(builder)
     }
 
+    /// Back-paginate a room's history in the background to find its latest
+    /// event, if there is none in the events that are known, with at most
+    /// `limit` requests per room for as long as the client lives. It doesn't
+    /// enable the other uses of automatic back-pagination.
+    pub fn latest_event_back_pagination_limit(self: Arc<Self>, limit: u32) -> Arc<Self> {
+        let mut builder = unwrap_or_clone_arc(self);
+        builder.latest_event_back_pagination_limit = Some(limit);
+        Arc::new(builder)
+    }
+
     /// Set message types that only count as messages, for the latest event of a
     /// room and for its number of unread messages, if they are listed.
     ///
@@ -618,6 +630,10 @@ impl ClientBuilder {
             .with_enable_automatic_back_pagination(builder.enable_automatic_back_pagination)
             .with_event_cache(!builder.system_is_memory_constrained)
             .disable_well_known_lookup(builder.disable_well_known_lookup);
+
+        if let Some(limit) = builder.latest_event_back_pagination_limit {
+            inner_builder = inner_builder.with_latest_event_back_pagination_limit(limit as usize);
+        }
 
         if let Some(types) = builder.restricted_message_types {
             inner_builder = inner_builder.with_restricted_message_types(types);

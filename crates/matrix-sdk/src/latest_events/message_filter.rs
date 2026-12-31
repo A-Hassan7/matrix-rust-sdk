@@ -54,6 +54,13 @@ impl RestrictedMessageTypes {
 /// Configuration for computing the latest events.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LatestEventsConfig {
+    /// How many requests may be made per room to find a latest event in its
+    /// older history. See
+    /// [`ClientBuilder::with_latest_event_back_pagination_limit`].
+    ///
+    /// [`ClientBuilder::with_latest_event_back_pagination_limit`]: crate::ClientBuilder::with_latest_event_back_pagination_limit
+    pub back_pagination_limit: Option<usize>,
+
     /// See [`RestrictedMessageTypes`].
     pub restricted_message_types: Option<Arc<RestrictedMessageTypes>>,
 }

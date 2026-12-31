@@ -575,6 +575,7 @@ impl ClientInner {
                     &client,
                     client.base_client.event_cache_store().clone(),
                     enable_automatic_back_pagination,
+                    client.latest_events_config.back_pagination_limit.is_some(),
                 )
             })
         }));
