@@ -61,7 +61,11 @@ use super::{
 };
 #[cfg(feature = "e2e-encryption")]
 use crate::event_cache::redecryptor;
-use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
+use crate::{
+    event_cache::caches::room::LinkedChunkUpdateSender,
+    latest_events::{MessageFilter, filter_timeline_event},
+    room::WeakRoom,
+};
 
 pub struct ThreadEventCacheState {
     /// The room owning this thread.
@@ -576,13 +580,8 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 .thread_linked_chunk()
                 .revents()
                 .find(|(_position, event)| {
-                    crate::latest_events::filter_timeline_event(
-                        event,
-                        None,
-                        &self.state.own_user_id,
-                        None,
-                    )
-                    .is_break()
+                    !event.kind.is_utd()
+                        && filter_timeline_event(event, None, &MessageFilter::default()).is_break()
                 })
                 .and_then(|(_position, event)| event.event_id().map(ToOwned::to_owned));
 

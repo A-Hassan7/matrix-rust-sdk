@@ -72,6 +72,7 @@ use crate::{
     config::RequestConfig,
     error::RumaApiError,
     http_client::HttpClient,
+    latest_events::{LatestEventsConfig, RestrictedMessageTypes},
     media::{DefaultMediaFetcher, MediaFetcher},
     send_queue::SendQueueData,
     sliding_sync::VersionBuilder as SlidingSyncVersionBuilder,
@@ -137,6 +138,7 @@ pub struct ClientBuilder {
     #[cfg(feature = "e2e-encryption")]
     enable_share_history_on_invite: bool,
     enable_automatic_back_pagination: bool,
+    latest_events_config: LatestEventsConfig,
     enable_event_cache: bool,
     cross_process_lock_config: CrossProcessLockConfig,
     threading_support: ThreadingSupport,
@@ -180,6 +182,7 @@ impl ClientBuilder {
             #[cfg(feature = "e2e-encryption")]
             enable_share_history_on_invite: true,
             enable_automatic_back_pagination: false,
+            latest_events_config: LatestEventsConfig::default(),
             enable_event_cache: true,
             cross_process_lock_config: CrossProcessLockConfig::MultiProcess {
                 holder_name: Self::DEFAULT_CROSS_PROCESS_STORE_LOCKS_HOLDER_NAME.to_owned(),
@@ -595,6 +598,15 @@ impl ClientBuilder {
         self
     }
 
+    /// Set message types that only count as messages, for the latest event of a
+    /// room and for its number of unread messages, if they are listed.
+    ///
+    /// Not set by default.
+    pub fn with_restricted_message_types(mut self, types: RestrictedMessageTypes) -> Self {
+        self.latest_events_config.restricted_message_types = Some(Arc::new(types));
+        self
+    }
+
     /// Whether to enable the [`EventCache`], and the [`LatestEvents`] which
     /// depend on it.
     ///
@@ -792,6 +804,7 @@ impl ClientBuilder {
             self.respect_login_well_known,
             self.well_known_lookup_disabled,
             self.enable_automatic_back_pagination,
+            self.latest_events_config,
             self.enable_event_cache,
             send_queue,
             #[cfg(feature = "e2e-encryption")]

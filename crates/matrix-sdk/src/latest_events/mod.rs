@@ -48,6 +48,7 @@
 
 mod error;
 mod latest_event;
+mod message_filter;
 mod room_latest_events;
 
 use std::{
@@ -66,6 +67,8 @@ use latest_event::{LatestEvent, With};
 pub use latest_event::{LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue};
 use matrix_sdk_base::{RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, timer};
 use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
+pub use message_filter::RestrictedMessageTypes;
+pub(crate) use message_filter::{LatestEventsConfig, MessageFilter};
 use room_latest_events::{RoomLatestEvents, RoomLatestEventsWriteGuard};
 use ruma::{EventId, OwnedRoomId, RoomId};
 use tokio::{
@@ -691,8 +694,8 @@ mod tests {
     use ruma::{
         MilliSecondsSinceUnixEpoch, OwnedTransactionId, event_id,
         events::{
-            AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
-            room::member::{MembershipState, SyncRoomMemberEvent},
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+            room::member::MembershipState,
         },
         owned_event_id, owned_room_id, room_id, user_id,
     };
@@ -1534,26 +1537,9 @@ mod tests {
             // The event cache has received its update from the sync. It has
             // emitted a generic update, which has been received by
             // `LatestEvents` tasks, up to the `compute_latest_events` which has
-            // updated the latest event value.
-            assert_matches!(
-                latest_event_stream.next().await,
-                Some(LatestEventValue::Remote(RemoteLatestEventValue { kind: TimelineEventKind::PlainText { event }, .. })) => {
-                    assert_matches!(
-                        event.deserialize().unwrap(),
-                        AnySyncTimelineEvent::State(
-                            AnySyncStateEvent::RoomMember(
-                                SyncRoomMemberEvent::Original(event)
-                            )
-                        ) => {
-                            assert_eq!(event.event_id, event_id_1);
-                            assert_eq!(event.content.membership, MembershipState::Join);
-                            assert_eq!(event.sender, own_user_id);
-                            assert_eq!(event.state_key, own_user_id);
-                            assert_eq!(u64::from(event.origin_server_ts.get()), now);
-                        }
-                    );
-                }
-            );
+            // updated the latest event value: the invite is gone, and joining
+            // isn't a message.
+            assert_matches!(latest_event_stream.next().await, Some(LatestEventValue::None));
 
             assert_pending!(latest_event_stream);
         }

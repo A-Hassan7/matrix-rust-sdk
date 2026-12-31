@@ -131,7 +131,7 @@ use crate::{
         EventHandlerStore, ObservableEventHandler, SyncEvent,
     },
     http_client::{HttpClient, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
-    latest_events::LatestEvents,
+    latest_events::{LatestEvents, LatestEventsConfig},
     live_locations_observer::BeaconInfoUpdate,
     media::{MediaError, MediaFetcher},
     notification_settings::NotificationSettings,
@@ -425,6 +425,9 @@ pub(crate) struct ClientInner {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) enable_share_history_on_invite: bool,
 
+    /// Configuration for computing the latest events.
+    pub(crate) latest_events_config: LatestEventsConfig,
+
     /// Data related to the [`SendQueue`].
     ///
     /// [`SendQueue`]: crate::send_queue::SendQueue
@@ -496,6 +499,7 @@ impl ClientInner {
         respect_login_well_known: bool,
         well_known_lookup_disabled: bool,
         enable_automatic_back_pagination: bool,
+        latest_events_config: LatestEventsConfig,
         enable_event_cache: bool,
         send_queue: Arc<SendQueueData>,
         #[cfg(feature = "e2e-encryption")] encryption_settings: EncryptionSettings,
@@ -544,6 +548,7 @@ impl ClientInner {
             verification_state: SharedObservable::new(VerificationState::Unknown),
             #[cfg(feature = "e2e-encryption")]
             enable_share_history_on_invite,
+            latest_events_config,
             server_max_upload_size: Mutex::new(OnceCell::new()),
             #[cfg(feature = "experimental-search")]
             search_index: search_index_handler,
@@ -4266,6 +4271,7 @@ impl Client {
                 self.inner.respect_login_well_known,
                 self.well_known_lookup_disabled(),
                 false,
+                self.inner.latest_events_config.clone(),
                 // We don't need the `EventCache` in a notification client.
                 false,
                 self.inner.send_queue_data.clone(),

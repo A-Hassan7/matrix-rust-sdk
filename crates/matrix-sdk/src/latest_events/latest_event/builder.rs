@@ -12,33 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::HashMap,
-    iter::once,
-    ops::{ControlFlow, Deref},
-};
+use std::{collections::HashMap, iter::once, ops::ControlFlow};
 
 pub use matrix_sdk_base::latest_event::{LatestEventValue, LocalLatestEventValue};
 use matrix_sdk_base::{
     check_validity_of_replacement_events, deserialized_responses::TimelineEvent,
     store::SerializableEventContent,
 };
+use matrix_sdk_common::serde_helpers::extract_relation;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId, UserId,
+    OwnedEventId, OwnedTransactionId, TransactionId,
     events::{
         AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
-        relation::Replacement,
+        relation::{RelationType, Replacement},
         room::{
-            member::MembershipChange,
+            encrypted,
             message::{MessageType, Relation, RoomMessageEventContent},
-            power_levels::RoomPowerLevels,
             redaction::RoomRedactionEventContent,
         },
     },
 };
 use tracing::{debug, error};
 
-use super::NeedMoreEvents;
+use super::{super::MessageFilter, NeedMoreEvents};
 use crate::{
     Room,
     event_cache::{RFindMapOutcome, RoomEventCache},
@@ -49,6 +45,10 @@ use crate::{
 /// The maximum number of stored chunks [`Builder::new_remote`] reads, past the
 /// in-memory ones, to find a candidate.
 pub(super) const MAX_STORED_CHUNKS_TO_SCAN: usize = 10;
+
+/// How many more in-memory events [`Builder::new_remote`] compares a candidate
+/// with, to find the one that was written last.
+const MAX_EVENTS_TO_COMPARE: usize = 50;
 
 /// A builder of [`LatestEventValue`]s.
 pub(super) struct Builder;
@@ -61,8 +61,7 @@ impl Builder {
     pub async fn new_remote(
         room_event_cache: &RoomEventCache,
         current_event: LatestEventValue,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: &MessageFilter,
         max_stored_chunks: usize,
     ) -> (Option<LatestEventValue>, NeedMoreEvents) {
         // If we are computing a value from the Event Cache, it's because we
@@ -70,83 +69,60 @@ impl Builder {
         // two categories: either an event has been added or updated, or the
         // room has been emptied (via `EventCache::clear_all_rooms` for
         // example).
-        //
-        // We consider the room has been emptied by default. If we are able to
-        // scan at least one in-memory event, we consider the room has not been
-        // emptied.
-        let mut room_has_been_emptied = true;
-        let mut current_value_must_be_erased = false;
+        let mut scan = Scan::new(current_event.event_id(), message_filter);
 
-        // Track the most recent edit for each event.
-        let mut latest_edit_for_event: HashMap<OwnedEventId, TimelineEvent> = HashMap::new();
+        // Events don't always arrive in the order in which they were written,
+        // e.g. when a bridge imports history. Prefer the one written last.
+        let mut candidate: Option<TimelineEvent> = None;
+        let mut number_of_compared_events = 0;
 
         let outcome = room_event_cache
-            .rfind_map_event_until_gap_by(max_stored_chunks, |event| {
-                // At least one event lives in-memory: we consider the room is not empty.
-                room_has_been_emptied = false;
+            .rfind_map_event_in_memory_by(|event| {
+                if candidate.is_some() {
+                    number_of_compared_events += 1;
 
-                match filter_timeline_event(
-                    event,
-                    current_event.event_id().as_ref(),
-                    own_user_id,
-                    power_levels,
-                ) {
-                    // Let's continue, event is not suitable.
-                    ControlFlow::Continue(FilterContinue {
-                        current_value_must_be_erased: erased,
-                        edited_event_id,
-                    }) => {
-                        current_value_must_be_erased = erased;
-
-                        if let Some(edited_event_id) = edited_event_id {
-                            // This is an edit. Store it if we haven't seen an
-                            // edit for the targeted event yet.
-                            latest_edit_for_event.entry(edited_event_id).or_insert(event.clone());
-                        }
-
-                        None
-                    }
-
-                    // Stop! We found a suitable event!
-                    ControlFlow::Break(()) => {
-                        // Return the latest known edit of the event or the
-                        // event itself if it hasn't been replaced or the
-                        // replacement is invalid.
-                        if let Some(event_id) = event.event_id()
-                            && let Some(edit) = latest_edit_for_event.get(event_id)
-                        {
-                            let original = event.kind.raw();
-                            let original_encryption_info = event.kind.encryption_info();
-
-                            let replacement = edit.kind.raw();
-                            let replacement_encryption_info = event.kind.encryption_info();
-
-                            Some(
-                                match check_validity_of_replacement_events(
-                                    original,
-                                    original_encryption_info.map(|e| &(**e)),
-                                    replacement,
-                                    replacement_encryption_info.map(|e| &(**e)),
-                                ) {
-                                    Ok(_) => edit.clone(),
-                                    Err(e) => {
-                                        debug!(
-                                        "Skipping an edit of a latest event due to the replacement event being invalid: {e}"
-                                    );
-                                        event.clone()
-                                    }
-                                },
-                            )
-                        } else {
-                            Some(event.clone())
-                        }
+                    if number_of_compared_events > MAX_EVENTS_TO_COMPARE {
+                        return Some(());
                     }
                 }
+
+                if let Some(event) = scan.visit(event)
+                    && candidate
+                        .as_ref()
+                        .is_none_or(|candidate| event.timestamp() > candidate.timestamp())
+                {
+                    candidate = Some(event);
+                }
+
+                None
             })
             .await;
 
+        if let Err(err) = outcome {
+            error!("Failed to look for a latest event candidate in memory: {err}");
+        }
+
+        let outcome = match candidate {
+            Some(event) => Ok(RFindMapOutcome::Found(event)),
+            None => {
+                room_event_cache
+                    .rfind_map_event_until_gap_by(max_stored_chunks, |event| scan.visit(event))
+                    .await
+            }
+        };
+
         let need_more_events = match outcome {
             Ok(RFindMapOutcome::Found(event)) => {
+                // The current value may have been written later, although it's
+                // further up.
+                if let LatestEventValue::Remote(current_event) = &current_event
+                    && current_event.timestamp() > event.timestamp()
+                    && let CurrentEvent::Message(current_event) =
+                        scan.reload_current_event(room_event_cache, current_event).await
+                {
+                    return (Some(LatestEventValue::Remote(current_event)), NeedMoreEvents::No);
+                }
+
                 return (Some(LatestEventValue::Remote(event)), NeedMoreEvents::No);
             }
             Ok(RFindMapOutcome::ReachedGap) => NeedMoreEvents::Yes,
@@ -157,12 +133,31 @@ impl Builder {
             }
         };
 
-        // When the room has been emptied, we must erase any previous value.
-        if room_has_been_emptied {
-            current_value_must_be_erased = true;
-        }
+        // There is no candidate. The current value stays only if it's still a
+        // message.
+        let new_value = if scan.room_has_been_emptied || scan.current_event_is_redacted {
+            Some(LatestEventValue::default())
+        } else {
+            match &current_event {
+                LatestEventValue::Remote(current_event) => {
+                    match scan.reload_current_event(room_event_cache, current_event).await {
+                        CurrentEvent::NotAMessage => Some(LatestEventValue::default()),
+                        // It has been edited.
+                        CurrentEvent::Message(event)
+                            if event.event_id() != current_event.event_id() =>
+                        {
+                            Some(LatestEventValue::Remote(event))
+                        }
+                        CurrentEvent::Message(_) | CurrentEvent::Unknown => None,
+                    }
+                }
+                // The room has events, so the invite has been accepted.
+                LatestEventValue::RemoteInvite { .. } => Some(LatestEventValue::default()),
+                _ => None,
+            }
+        };
 
-        (current_value_must_be_erased.then(LatestEventValue::default), need_more_events)
+        (new_value, need_more_events)
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {
@@ -191,20 +186,24 @@ impl Builder {
         buffer_of_values_for_local_events: &mut BufferOfValuesForLocalEvents,
         room_event_cache: &RoomEventCache,
         current_event: LatestEventValue,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: &MessageFilter,
     ) -> Option<LatestEventValue> {
         use crate::send_queue::{LocalEcho, LocalEchoContent};
 
         match send_queue_update {
             // A new local event is being sent.
             //
-            // Let's create the `LatestEventValue` and push it in the buffer of values.
+            // Let's create the `LatestEventValue` and push it in the buffer of
+            // values.
             RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
                 transaction_id,
                 content: local_echo_content,
             }) => match local_echo_content {
-                LocalEchoContent::Event { serialized_event: serialized_event_content, .. } => {
+                LocalEchoContent::Event {
+                    serialized_event: serialized_event_content,
+                    send_handle,
+                    ..
+                } => {
                     Some(match serialized_event_content.deserialize() {
                         Ok(content) => {
                             if filter_any_message_like_event_content(
@@ -214,7 +213,7 @@ impl Builder {
                             .is_break()
                             {
                                 let local_value = LocalLatestEventValue {
-                                    timestamp: MilliSecondsSinceUnixEpoch::now(),
+                                    timestamp: send_handle.created_at,
                                     content: serialized_event_content.clone(),
                                 };
 
@@ -284,8 +283,7 @@ impl Builder {
                     buffer_of_values_for_local_events,
                     room_event_cache,
                     current_event,
-                    own_user_id,
-                    power_levels,
+                    message_filter,
                 )
                 .await
                 .or(or)
@@ -318,8 +316,7 @@ impl Builder {
                             && let (Some(latest_event_value), _) = Self::new_remote(
                                 room_event_cache,
                                 current_event,
-                                own_user_id,
-                                power_levels,
+                                message_filter,
                                 MAX_STORED_CHUNKS_TO_SCAN,
                             )
                             .await
@@ -343,8 +340,7 @@ impl Builder {
                     buffer_of_values_for_local_events,
                     room_event_cache,
                     current_event,
-                    own_user_id,
-                    power_levels,
+                    message_filter,
                 )
                 .await
             }
@@ -391,8 +387,7 @@ impl Builder {
                     buffer_of_values_for_local_events,
                     room_event_cache,
                     current_event,
-                    own_user_id,
-                    power_levels,
+                    message_filter,
                 )
                 .await
             }
@@ -419,8 +414,7 @@ impl Builder {
                     buffer_of_values_for_local_events,
                     room_event_cache,
                     current_event,
-                    own_user_id,
-                    power_levels,
+                    message_filter,
                 )
                 .await
             }
@@ -436,8 +430,7 @@ impl Builder {
                     buffer_of_values_for_local_events,
                     room_event_cache,
                     current_event,
-                    own_user_id,
-                    power_levels,
+                    message_filter,
                 )
                 .await
             }
@@ -459,8 +452,7 @@ impl Builder {
         buffer_of_values_for_local_events: &mut BufferOfValuesForLocalEvents,
         room_event_cache: &RoomEventCache,
         current_event: LatestEventValue,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: &MessageFilter,
     ) -> Option<LatestEventValue> {
         if let Some((_, value)) = buffer_of_values_for_local_events.last() {
             Some(value.clone())
@@ -468,13 +460,153 @@ impl Builder {
             Self::new_remote(
                 room_event_cache,
                 current_event,
-                own_user_id,
-                power_levels,
+                message_filter,
                 MAX_STORED_CHUNKS_TO_SCAN,
             )
             .await
             .0
         }
+    }
+}
+
+/// What became of the event of the current [`LatestEventValue`].
+enum CurrentEvent {
+    /// It's still a message. This is how it looks now.
+    Message(TimelineEvent),
+    /// It's not a message, or not anymore, e.g. because it has been redacted.
+    NotAMessage,
+    /// The event isn't in the Event Cache.
+    Unknown,
+}
+
+/// The state of a scan of the events of a room, from the most recent one, for
+/// [`Builder::new_remote`].
+struct Scan<'a> {
+    message_filter: &'a MessageFilter,
+
+    /// The event ID of the current [`LatestEventValue`].
+    current_event_id: Option<OwnedEventId>,
+
+    /// The most recent edit for each event.
+    latest_edit_for_event: HashMap<OwnedEventId, TimelineEvent>,
+
+    /// We consider the room has been emptied by default. If we are able to scan
+    /// at least one event, we consider the room has not been emptied.
+    room_has_been_emptied: bool,
+
+    /// Whether a redaction of the current event has been seen.
+    current_event_is_redacted: bool,
+}
+
+impl<'a> Scan<'a> {
+    fn new(current_event_id: Option<OwnedEventId>, message_filter: &'a MessageFilter) -> Self {
+        Self {
+            message_filter,
+            current_event_id,
+            latest_edit_for_event: HashMap::new(),
+            room_has_been_emptied: true,
+            current_event_is_redacted: false,
+        }
+    }
+
+    /// Return the event, with its latest edit applied, if it's a suitable
+    /// latest event.
+    fn visit(&mut self, event: &TimelineEvent) -> Option<TimelineEvent> {
+        self.room_has_been_emptied = false;
+
+        match filter_timeline_event(event, self.current_event_id.as_ref(), self.message_filter) {
+            // Let's continue, event is not suitable.
+            ControlFlow::Continue(FilterContinue {
+                current_value_must_be_erased,
+                edited_event_id,
+            }) => {
+                self.current_event_is_redacted |= current_value_must_be_erased;
+
+                if let Some(edited_event_id) = edited_event_id {
+                    // This is an edit. Store it if we haven't seen an edit for
+                    // the targeted event yet.
+                    self.latest_edit_for_event.entry(edited_event_id).or_insert(event.clone());
+                }
+
+                None
+            }
+
+            // We found a suitable event!
+            ControlFlow::Break(()) => Some(self.with_latest_edit(event)),
+        }
+    }
+
+    /// Return the latest known edit of the event, or the event itself if it
+    /// hasn't been replaced or the replacement is invalid.
+    ///
+    /// An edit has the timestamp of the original event: editing an old message
+    /// doesn't make it a new one.
+    fn with_latest_edit(&self, event: &TimelineEvent) -> TimelineEvent {
+        let Some(edit) =
+            event.event_id().and_then(|event_id| self.latest_edit_for_event.get(event_id))
+        else {
+            return event.clone();
+        };
+
+        match check_validity_of_replacement_events(
+            event.kind.raw(),
+            event.kind.encryption_info().map(|e| &(**e)),
+            edit.kind.raw(),
+            edit.kind.encryption_info().map(|e| &(**e)),
+        ) {
+            Ok(_) => {
+                let mut edit = edit.clone();
+                edit.timestamp = event.timestamp();
+                edit
+            }
+            Err(e) => {
+                debug!(
+                    "Skipping an edit of a latest event due to the replacement event being invalid: {e}"
+                );
+                event.clone()
+            }
+        }
+    }
+
+    /// Look the event of the current [`LatestEventValue`] up in the Event
+    /// Cache.
+    async fn reload_current_event(
+        &self,
+        room_event_cache: &RoomEventCache,
+        current_event: &TimelineEvent,
+    ) -> CurrentEvent {
+        if self.current_event_is_redacted {
+            return CurrentEvent::NotAMessage;
+        }
+
+        // The current event may be the edit of another one.
+        let edited_event_id = extract_relation(current_event.raw())
+            .filter(|(relation_type, _)| *relation_type == RelationType::Replacement)
+            .map(|(_, event_id)| event_id);
+
+        let Some(original_event_id) =
+            edited_event_id.as_deref().or_else(|| current_event.event_id())
+        else {
+            return CurrentEvent::Unknown;
+        };
+
+        let Ok(Some(original_event)) = room_event_cache.find_event(original_event_id).await else {
+            return CurrentEvent::Unknown;
+        };
+
+        if filter_timeline_event(&original_event, None, self.message_filter).is_continue() {
+            return CurrentEvent::NotAMessage;
+        }
+
+        CurrentEvent::Message(
+            if edited_event_id.is_some()
+                && !self.latest_edit_for_event.contains_key(original_event_id)
+            {
+                current_event.clone()
+            } else {
+                self.with_latest_edit(&original_event)
+            },
+        )
     }
 }
 
@@ -533,7 +665,7 @@ impl BufferOfValuesForLocalEvents {
     }
 
     /// Get the last [`LatestEventValue`].
-    fn last(&self) -> Option<&(OwnedTransactionId, LatestEventValue)> {
+    pub fn last(&self) -> Option<&(OwnedTransactionId, LatestEventValue)> {
         self.buffer.last()
     }
 
@@ -550,7 +682,7 @@ impl BufferOfValuesForLocalEvents {
     ///
     /// Panics if `value` is not of kind [`LatestEventValue::LocalIsSending`] or
     /// [`LatestEventValue::LocalCannotBeSent`].
-    fn push(&mut self, transaction_id: OwnedTransactionId, value: LatestEventValue) {
+    pub fn push(&mut self, transaction_id: OwnedTransactionId, value: LatestEventValue) {
         assert!(value.is_local(), "`value` must be a local `LatestEventValue`");
 
         self.buffer.push((transaction_id, value));
@@ -700,12 +832,12 @@ fn filter_continue_with_edit(edited_event_id: OwnedEventId) -> ControlFlow<(), F
 pub fn filter_timeline_event(
     event: &TimelineEvent,
     current_value_event_id: Option<&OwnedEventId>,
-    own_user_id: &UserId,
-    power_levels: Option<&RoomPowerLevels>,
+    message_filter: &MessageFilter,
 ) -> ControlFlow<(), FilterContinue> {
     // Cast the event into an `AnySyncTimelineEvent`. If deserializing fails, we
     // ignore the event.
-    let event = match event.raw().deserialize() {
+    let raw_event = event.raw();
+    let event = match raw_event.deserialize() {
         Ok(event) => event,
         Err(error) => {
             error!(
@@ -716,6 +848,10 @@ pub fn filter_timeline_event(
             return filter_continue();
         }
     };
+
+    if message_filter.is_ignored_notice(raw_event) {
+        return filter_continue();
+    }
 
     match event {
         AnySyncTimelineEvent::MessageLike(message_like_event) => {
@@ -730,9 +866,7 @@ pub fn filter_timeline_event(
             }
         }
 
-        AnySyncTimelineEvent::State(state) => {
-            filter_any_sync_state_event(state, own_user_id, power_levels)
-        }
+        AnySyncTimelineEvent::State(state) => filter_any_sync_state_event(state),
     }
 }
 
@@ -765,9 +899,10 @@ fn filter_any_message_like_event_content(
             }
         }
 
-        // `org.matrix.msc3381.poll.start` `m.call.invite` `m.rtc.notification`
-        // `m.sticker`
+        // `org.matrix.msc3381.poll.start` `m.poll.start` `m.call.invite`
+        // `m.rtc.notification` `m.sticker`
         AnyMessageLikeEventContent::UnstablePollStart(_)
+        | AnyMessageLikeEventContent::PollStart(_)
         | AnyMessageLikeEventContent::CallInvite(_)
         | AnyMessageLikeEventContent::RtcNotification(_)
         | AnyMessageLikeEventContent::Sticker(_) => filter_break(),
@@ -788,67 +923,28 @@ fn filter_any_message_like_event_content(
         }
 
         // `m.room.encrypted`
-        AnyMessageLikeEventContent::RoomEncrypted(_) => {
-            // **explicitly** not suitable.
-            filter_continue()
-        }
+        //
+        // The event can't be decrypted, or not yet. It's suitable, so that the
+        // room has the right position in a list, unless its relation tells that
+        // it's an edit, a reaction, the vote in a poll or the like.
+        AnyMessageLikeEventContent::RoomEncrypted(content) => match content.relates_to {
+            Some(
+                encrypted::Relation::Replacement(_)
+                | encrypted::Relation::Annotation(_)
+                | encrypted::Relation::Reference(_),
+            ) => filter_continue(),
+            _ => filter_break(),
+        },
 
         // Everything else is considered not suitable.
         _ => filter_continue(),
     }
 }
 
-fn filter_any_sync_state_event(
-    event: AnySyncStateEvent,
-    own_user_id: &UserId,
-    power_levels: Option<&RoomPowerLevels>,
-) -> ControlFlow<(), FilterContinue> {
+/// State events aren't messages, including the membership of the current user:
+/// a room that has been joined recently isn't one with a recent message.
+fn filter_any_sync_state_event(event: AnySyncStateEvent) -> ControlFlow<(), FilterContinue> {
     match event {
-        AnySyncStateEvent::RoomMember(SyncStateEvent::Original(member)) => {
-            match member.membership_change() {
-                MembershipChange::Knocked => {
-                    let can_accept_or_decline_knocks = match power_levels {
-                        Some(room_power_levels) => {
-                            room_power_levels.user_can_invite(own_user_id)
-                                || room_power_levels
-                                    .user_can_kick_user(own_user_id, &member.state_key)
-                        }
-                        None => false,
-                    };
-
-                    // The current user can act on the knock changes, so they
-                    // should be displayed
-                    if can_accept_or_decline_knocks {
-                        return filter_break();
-                    }
-
-                    filter_continue()
-                }
-
-                // A member has joined one way or another.
-                MembershipChange::Joined
-                | MembershipChange::Invited
-                | MembershipChange::InvitationAccepted
-                | MembershipChange::KnockAccepted => {
-                    // This member _is_ the current user, not someone else! This
-                    // is a valid state event:
-                    //
-                    // - the user is joining a room (for the first time or
-                    //   again): we want a `LatestEventValue` to get a first
-                    //   value!
-                    // - the user is being invited: we want a `LatestEventValue`
-                    //   to represent the invitation!
-                    if member.state_key.deref() == own_user_id {
-                        filter_break()
-                    } else {
-                        filter_continue()
-                    }
-                }
-
-                _ => filter_continue(),
-            }
-        }
-
         // `org.matrix.msc3672.beacon_info`
         //
         // Both the start (`is_live() == true`) and stop (`is_live() == false`)
@@ -872,10 +968,13 @@ mod filter_tests {
             room::{member::MembershipState, message::RoomMessageEventContent},
             rtc::notification::NotificationType,
         },
-        owned_event_id, owned_user_id, user_id,
+        owned_event_id, owned_user_id,
+        serde::Raw,
+        user_id,
     };
+    use serde_json::json;
 
-    use super::{ControlFlow, FilterContinue, filter_timeline_event};
+    use super::{ControlFlow, FilterContinue, MessageFilter, TimelineEvent, filter_timeline_event};
 
     macro_rules! assert_latest_event_content {
         ( event | $event_factory:ident | $event_builder:block
@@ -897,7 +996,7 @@ mod filter_tests {
             };
 
             assert_matches!(
-                filter_timeline_event(&event, None, user_id!("@mnt_io:matrix.org"), None),
+                filter_timeline_event(&event, None, &MessageFilter::default()),
                 $expect
             );
         };
@@ -921,7 +1020,7 @@ mod filter_tests {
             .edit(event_id, RoomMessageEventContent::text_plain("hello").into())
             .into_event();
 
-        assert_matches!(filter_timeline_event(&event, None, user_id, None), ControlFlow::Continue(FilterContinue { current_value_must_be_erased, edited_event_id }) => {
+        assert_matches!(filter_timeline_event(&event, None, &MessageFilter::default()), ControlFlow::Continue(FilterContinue { current_value_must_be_erased, edited_event_id }) => {
                     assert!(current_value_must_be_erased.not());
                     assert_eq!(edited_event_id, Some(event_id.to_owned()));
                 }
@@ -941,7 +1040,7 @@ mod filter_tests {
             let current_value_event_id = None;
 
             assert_matches!(
-                filter_timeline_event(&event, current_value_event_id, user_id, None),
+                filter_timeline_event(&event, current_value_event_id, &MessageFilter::default()),
                 ControlFlow::Continue(FilterContinue { current_value_must_be_erased, edited_event_id }) => {
                     assert!(current_value_must_be_erased.not());
                     assert!(edited_event_id.is_none());
@@ -955,7 +1054,7 @@ mod filter_tests {
             let current_value_event_id = Some(owned_event_id!("$ev1"));
 
             assert_matches!(
-                filter_timeline_event(&event, current_value_event_id.as_ref(), user_id, None),
+                filter_timeline_event(&event, current_value_event_id.as_ref(), &MessageFilter::default()),
                 ControlFlow::Continue(FilterContinue { current_value_must_be_erased, edited_event_id }) => {
                     assert!(current_value_must_be_erased.not());
                     assert!(edited_event_id.is_none());
@@ -969,7 +1068,7 @@ mod filter_tests {
             let current_value_event_id = Some(event_id.to_owned());
 
             assert_matches!(
-                filter_timeline_event(&event, current_value_event_id.as_ref(), user_id, None),
+                filter_timeline_event(&event, current_value_event_id.as_ref(), &MessageFilter::default()),
                 ControlFlow::Continue(FilterContinue { current_value_must_be_erased, edited_event_id }) => {
                     assert!(current_value_must_be_erased);
                     assert!(edited_event_id.is_none());
@@ -1078,8 +1177,51 @@ mod filter_tests {
                     ))
                     .into_event()
             }
-            is not a candidate
+            is a candidate
         );
+    }
+
+    #[test]
+    fn test_encrypted_event_with_a_relation() {
+        let encrypted = |relation: serde_json::Value| {
+            TimelineEvent::from_plaintext(
+                Raw::from_json_string(
+                    json!({
+                        "type": "m.room.encrypted",
+                        "event_id": "$ev1",
+                        "sender": "@mnt_io:matrix.org",
+                        "origin_server_ts": 42,
+                        "content": {
+                            "algorithm": "m.megolm.v1.aes-sha2",
+                            "ciphertext": "cipher",
+                            "session_id": "session_id",
+                            "m.relates_to": relation,
+                        },
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            )
+        };
+
+        // An edit, a reaction, and e.g. a vote in a poll.
+        for relation in [
+            json!({ "rel_type": "m.replace", "event_id": "$ev0" }),
+            json!({ "rel_type": "m.annotation", "event_id": "$ev0", "key": "+1" }),
+            json!({ "rel_type": "m.reference", "event_id": "$ev0" }),
+        ] {
+            let event = encrypted(relation);
+            assert!(filter_timeline_event(&event, None, &MessageFilter::default()).is_continue());
+        }
+
+        // A reply, and a message in a thread.
+        for relation in [
+            json!({ "m.in_reply_to": { "event_id": "$ev0" } }),
+            json!({ "rel_type": "m.thread", "event_id": "$ev0" }),
+        ] {
+            let event = encrypted(relation);
+            assert!(filter_timeline_event(&event, None, &MessageFilter::default()).is_break());
+        }
     }
 
     #[test]
@@ -1100,7 +1242,7 @@ mod filter_tests {
     }
 
     #[test]
-    fn test_knocked_without_power_levels() {
+    fn test_knocked() {
         assert_latest_event_content!(
             event | event_factory | {
                 event_factory
@@ -1110,83 +1252,6 @@ mod filter_tests {
             }
             is not a candidate
         );
-    }
-
-    #[test]
-    fn test_knocked_with_power_levels() {
-        use ruma::{
-            events::room::power_levels::{RoomPowerLevels, RoomPowerLevelsSource},
-            room_version_rules::AuthorizationRules,
-        };
-
-        let user_id = user_id!("@mnt_io:matrix.org");
-        let other_user_id = user_id!("@other_mnt_io:server.name");
-        let event_factory = EventFactory::new().sender(user_id);
-        let event =
-            event_factory.member(other_user_id).membership(MembershipState::Knock).into_event();
-
-        let mut room_power_levels =
-            RoomPowerLevels::new(RoomPowerLevelsSource::None, &AuthorizationRules::V1, []);
-        room_power_levels.users.insert(user_id.to_owned(), 5.into());
-        room_power_levels.users.insert(other_user_id.to_owned(), 4.into());
-
-        // Cannot accept. Cannot decline.
-        {
-            room_power_levels.invite = 10.into();
-            room_power_levels.kick = 10.into();
-            assert!(
-                filter_timeline_event(&event, None, user_id, Some(&room_power_levels))
-                    .is_continue(),
-                "cannot accept, cannot decline",
-            );
-        }
-
-        // Can accept. Cannot decline.
-        {
-            room_power_levels.invite = 0.into();
-            room_power_levels.kick = 10.into();
-            assert!(
-                filter_timeline_event(&event, None, user_id, Some(&room_power_levels)).is_break(),
-                "can accept, cannot decline",
-            );
-        }
-
-        // Cannot accept. Can decline.
-        {
-            room_power_levels.invite = 10.into();
-            room_power_levels.kick = 0.into();
-            assert!(
-                filter_timeline_event(&event, None, user_id, Some(&room_power_levels)).is_break(),
-                "cannot accept, can decline",
-            );
-        }
-
-        // Can accept. Can decline.
-        {
-            room_power_levels.invite = 0.into();
-            room_power_levels.kick = 0.into();
-            assert!(
-                filter_timeline_event(&event, None, user_id, Some(&room_power_levels)).is_break(),
-                "can accept, can decline",
-            );
-        }
-
-        // Cannot accept. Can decline. But with an other user ID with at least
-        // the same levels, i.e. the current user cannot kick another user with
-        // the same or higher levels.
-        {
-            room_power_levels.users.insert(user_id.to_owned(), 5.into());
-            room_power_levels.users.insert(other_user_id.to_owned(), 5.into());
-
-            room_power_levels.invite = 10.into();
-            room_power_levels.kick = 0.into();
-
-            assert!(
-                filter_timeline_event(&event, None, user_id, Some(&room_power_levels))
-                    .is_continue(),
-                "cannot accept, can decline, at least same user levels",
-            );
-        }
     }
 
     #[test]
@@ -1200,7 +1265,7 @@ mod filter_tests {
                     .previous(MembershipState::Knock)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1229,7 +1294,7 @@ mod filter_tests {
                     .membership(MembershipState::Join)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1244,7 +1309,7 @@ mod filter_tests {
                     .previous(MembershipState::Leave)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1273,7 +1338,7 @@ mod filter_tests {
                     .membership(MembershipState::Invite)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1288,7 +1353,7 @@ mod filter_tests {
                     .previous(MembershipState::Leave)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1317,7 +1382,7 @@ mod filter_tests {
                     .previous(MembershipState::Invite)
                     .into_event()
             }
-            is a candidate
+            is not a candidate
         );
     }
 
@@ -1724,7 +1789,8 @@ mod builder_tests {
     };
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        EventId, MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedTransactionId, event_id,
+        EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId,
+        event_id,
         events::{
             AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
             SyncMessageLikeEvent, reaction::ReactionEventContent, relation::Annotation,
@@ -1738,7 +1804,8 @@ mod builder_tests {
 
     use super::{
         super::RemoteLatestEventValue, BufferOfValuesForLocalEvents, Builder, LatestEventValue,
-        MAX_STORED_CHUNKS_TO_SCAN, RoomEventCache, RoomSendQueueUpdate,
+        MAX_STORED_CHUNKS_TO_SCAN, MessageFilter, RoomEventCache, RoomSendQueueUpdate,
+        TimelineEvent,
     };
     use crate::{
         Client, Error,
@@ -1890,7 +1957,7 @@ mod builder_tests {
             // We get `event_id_1` because `event_id_2` isn't a candidate, and
             // `event_id_0` hasn't been read yet (because events are read
             // backwards).
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "world"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "world"
         );
     }
 
@@ -1954,8 +2021,7 @@ mod builder_tests {
             Builder::new_remote(
                 &room_event_cache,
                 current_value,
-                user_id,
-                None,
+                &MessageFilter::default(),
                 MAX_STORED_CHUNKS_TO_SCAN
             )
             .await
@@ -2025,7 +2091,7 @@ mod builder_tests {
         // A candidate is found, so it's a `Some(LatestEventValue::Remote)` that
         // is returned! Let's check the event.
         assert_remote_value_matches_room_message_with_body!(
-            Builder::new_remote(&room_event_cache, current_value, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
+            Builder::new_remote(&room_event_cache, current_value, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
         );
     }
 
@@ -2084,8 +2150,7 @@ mod builder_tests {
             Builder::new_remote(
                 &room_event_cache,
                 current_value,
-                user_id,
-                None,
+                &MessageFilter::default(),
                 MAX_STORED_CHUNKS_TO_SCAN
             )
             .await
@@ -2152,8 +2217,7 @@ mod builder_tests {
             Builder::new_remote(
                 &room_event_cache,
                 current_value,
-                user_id,
-                None,
+                &MessageFilter::default(),
                 MAX_STORED_CHUNKS_TO_SCAN
             )
             .await
@@ -2219,7 +2283,7 @@ mod builder_tests {
         // A candidate is found, so it MUST BE a
         // `Some(LatestEventValue::Remote(_))`, whatever the `current_value` is.
         assert_remote_value_matches_room_message_with_body!(
-            Builder::new_remote(&room_event_cache, current_value, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "world"
+            Builder::new_remote(&room_event_cache, current_value, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "world"
         );
     }
 
@@ -2281,7 +2345,7 @@ mod builder_tests {
         // Compute a new remote value: will be able to find a relevant
         // candidate.
         let current_value = assert_remote_value_matches_room_message_with_body!(
-            Builder::new_remote(&room_event_cache, current_value, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
+            Builder::new_remote(&room_event_cache, current_value, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
         );
 
         // Now, let's clear all rooms.
@@ -2292,8 +2356,7 @@ mod builder_tests {
             Builder::new_remote(
                 &room_event_cache,
                 current_value,
-                user_id,
-                None,
+                &MessageFilter::default(),
                 MAX_STORED_CHUNKS_TO_SCAN
             )
             .await
@@ -2362,7 +2425,7 @@ mod builder_tests {
 
         assert_remote_value_matches_room_message_with_body!(
             // We get `event_id_1` because it edits `event_id_0` which is a candidate.
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* goodbye"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* goodbye"
         );
     }
 
@@ -2431,7 +2494,7 @@ mod builder_tests {
 
         assert_remote_value_matches_room_message_with_body!(
             // We get `event_id_0` because the edit `event_id_1` is invalid.
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
         );
     }
 
@@ -2507,7 +2570,7 @@ mod builder_tests {
             // We get `event_id_1` because `event_id_2` isn't a candidate, and
             // `event_id_0` hasn't been read yet (because events are read
             // backwards).
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* err, hello"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* err, hello"
         );
     }
 
@@ -2548,7 +2611,8 @@ mod builder_tests {
                                 .event_id(event_id_3)
                                 .edit(event_id_2, RoomMessageEventContent::text_plain("D").into())
                                 .into(),
-                            // another replacement but this time for the first message
+                            // another replacement but this time for the first
+                            // message
                             event_factory
                                 .text_msg("* X")
                                 .event_id(event_id_4)
@@ -2581,7 +2645,7 @@ mod builder_tests {
 
         assert_remote_value_matches_room_message_with_body!(
             // We get `event_id_3` because `event_id_4` edits an older event.
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* D"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "* D"
         );
     }
 
@@ -2643,7 +2707,7 @@ mod builder_tests {
 
         assert_remote_value_matches_room_message_with_body!(
             // We get `event_id_0` because `event_id_1` edits an event that is unknown.
-            Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "A"
+            Builder::new_remote(&room_event_cache, LatestEventValue::None, &MessageFilter::default(), MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "A"
         );
     }
 
@@ -2705,8 +2769,7 @@ mod builder_tests {
             Builder::new_remote(
                 &room_event_cache,
                 LatestEventValue::None,
-                user_id,
-                None,
+                &MessageFilter::default(),
                 MAX_STORED_CHUNKS_TO_SCAN
             )
             .await
@@ -2786,8 +2849,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_new_local_event_with_content_of_kind_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
 
@@ -2800,7 +2862,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             )
         };
@@ -2815,7 +2877,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
         }
@@ -2826,8 +2888,7 @@ mod builder_tests {
     #[async_test]
     async fn test_local_new_local_event_with_content_of_kind_event_when_previous_local_event_cannot_be_sent()
      {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
 
@@ -2843,7 +2904,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -2863,7 +2924,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's marked as “cannot be sent”.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalCannotBeSent => with body = "A"
             );
 
@@ -2884,7 +2945,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalCannotBeSent => with body = "B"
             );
         }
@@ -2896,8 +2957,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_new_local_event_with_content_of_kind_react() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
 
@@ -2913,7 +2973,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -2943,8 +3003,7 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     previous_value,
-                    user_id,
-                    None
+                    &MessageFilter::default()
                 )
                 .await,
                 None
@@ -2956,8 +3015,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_cancelled_local_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -2980,7 +3038,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3000,7 +3058,7 @@ mod builder_tests {
             // The `LatestEventValue` hasn't changed, it still matches the
             // latest local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "C"
             );
 
@@ -3019,7 +3077,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it matches the previous (so
             // the first) local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -3043,8 +3101,7 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     previous_value,
-                    user_id,
-                    None
+                    &MessageFilter::default()
                 )
                 .await,
                 Some(LatestEventValue::None)
@@ -3056,8 +3113,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_sent_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -3077,7 +3133,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3098,7 +3154,7 @@ mod builder_tests {
             // The `LatestEventValue` hasn't changed, it still matches the
             // latest local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3119,7 +3175,7 @@ mod builder_tests {
 
             // The `LatestEventValue` hasn't changed.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalHasBeenSent {
                     value with body = "B",
                     event_id => {
@@ -3134,8 +3190,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_replaced_local_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -3155,7 +3210,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3183,7 +3238,7 @@ mod builder_tests {
             // The `LatestEventValue` hasn't changed, it still matches the
             // latest local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3210,7 +3265,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but with its new content.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B."
             );
 
@@ -3220,8 +3275,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_replaced_local_event_by_a_non_suitable_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id = OwnedTransactionId::from("txnid0");
@@ -3237,7 +3291,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -3271,8 +3325,7 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     previous_value,
-                    user_id,
-                    None
+                    &MessageFilter::default()
                 )
                 .await,
                 None
@@ -3284,8 +3337,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_replaced_local_event_twice() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id = OwnedTransactionId::from("txnid0");
@@ -3301,7 +3353,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -3327,7 +3379,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but with its new content.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value.clone(), user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value.clone(), &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3351,7 +3403,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but with its new content.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "C"
             );
 
@@ -3361,8 +3413,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_send_unrecoverable_error() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -3382,7 +3433,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3405,7 +3456,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's marked as “cannot be sent”.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalCannotBeSent => with body = "B"
             );
 
@@ -3428,7 +3479,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's “is sending”.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3439,8 +3490,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_send_recoverable_error() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -3460,7 +3510,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3484,7 +3534,7 @@ mod builder_tests {
             // The `LatestEventValue` still matches the latest local event and
             // should still be marked as a local being sent.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3507,7 +3557,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's “is sending”.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3518,8 +3568,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_retry_event() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id_0 = OwnedTransactionId::from("txnid0");
@@ -3539,7 +3588,7 @@ mod builder_tests {
 
                 // The `LatestEventValue` matches the new local event.
                 value = Some(assert_local_value_matches_room_message_with_body!(
-                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), user_id, None).await,
+                    Builder::new_local(&update, &mut buffer, &room_event_cache, value.unwrap_or_default(), &MessageFilter::default()).await,
                     LatestEventValue::LocalIsSending => with body = body
                 ));
             }
@@ -3562,7 +3611,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's marked as “cannot be sent”.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalCannotBeSent => with body = "B"
             );
 
@@ -3583,7 +3632,7 @@ mod builder_tests {
             // The `LatestEventValue` has changed, it still matches the latest
             // local event but it's “is sending”.
             assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, previous_value, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "B"
             );
 
@@ -3595,8 +3644,7 @@ mod builder_tests {
 
     #[async_test]
     async fn test_local_media_upload() {
-        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
-        let user_id = client.user_id().unwrap();
+        let (_client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
 
         let mut buffer = BufferOfValuesForLocalEvents::new();
         let transaction_id = OwnedTransactionId::from("txnid");
@@ -3612,7 +3660,7 @@ mod builder_tests {
 
             // The `LatestEventValue` matches the new local event.
             let value = assert_local_value_matches_room_message_with_body!(
-                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, user_id, None).await,
+                Builder::new_local(&update, &mut buffer, &room_event_cache, LatestEventValue::None, &MessageFilter::default()).await,
                 LatestEventValue::LocalIsSending => with body = "A"
             );
 
@@ -3639,8 +3687,7 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     previous_value,
-                    user_id,
-                    None
+                    &MessageFilter::default()
                 )
                 .await,
                 None
@@ -3710,8 +3757,7 @@ mod builder_tests {
                 &mut buffer,
                 &room_event_cache,
                 LatestEventValue::None,
-                user_id,
-                None,
+                &MessageFilter::default(),
             )
             .await
             => with body = "hello"
@@ -3786,8 +3832,7 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     LatestEventValue::None,
-                    user_id,
-                    None,
+                    &MessageFilter::default(),
                 )
                 .await,
                 LatestEventValue::LocalIsSending => with body = "hello"
@@ -3807,8 +3852,7 @@ mod builder_tests {
                 &mut buffer,
                 &room_event_cache,
                 previous_value,
-                user_id,
-                None,
+                &MessageFilter::default(),
             )
             .await
             => with body = "hello"
@@ -3878,8 +3922,7 @@ mod builder_tests {
                 &mut buffer,
                 &room_event_cache,
                 LatestEventValue::None,
-                user_id,
-                None,
+                &MessageFilter::default(),
             )
             .await
             => with body = "hello"
@@ -3913,13 +3956,236 @@ mod builder_tests {
                     &mut buffer,
                     &room_event_cache,
                     previous_value,
-                    user_id,
-                    None
+                    &MessageFilter::default()
                 )
                 .await,
                 None
             );
         };
         assert_eq!(buffer.buffer.len(), 0);
+    }
+
+    /// Compute a remote value for a room with these events in memory.
+    async fn new_remote_with(
+        events: Vec<TimelineEvent>,
+        current_value: LatestEventValue,
+        message_filter: &MessageFilter,
+    ) -> Option<LatestEventValue> {
+        let room_id = room_id!("!r0");
+
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: events,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room_id).await.unwrap();
+
+        Builder::new_remote(
+            &room_event_cache,
+            current_value,
+            message_filter,
+            MAX_STORED_CHUNKS_TO_SCAN,
+        )
+        .await
+        .0
+    }
+
+    fn event_id_and_timestamp(value: Option<LatestEventValue>) -> (OwnedEventId, u64) {
+        let value = value.expect("there should be a new value");
+
+        (value.event_id().unwrap(), value.timestamp().unwrap().get().into())
+    }
+
+    fn factory() -> EventFactory {
+        EventFactory::new().sender(user_id!("@bob:matrix.org")).room(room_id!("!r0"))
+    }
+
+    #[async_test]
+    async fn test_remote_is_the_event_written_last() {
+        let f = factory();
+
+        // `$new` was written after `$old`, although `$old` arrived after it.
+        let value = new_remote_with(
+            vec![
+                f.text_msg("new").server_ts(2000).event_id(event_id!("$new")).into(),
+                f.text_msg("old").server_ts(1000).event_id(event_id!("$old")).into(),
+            ],
+            LatestEventValue::None,
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_eq!(event_id_and_timestamp(value), (owned_event_id!("$new"), 2000));
+    }
+
+    #[async_test]
+    async fn test_remote_keeps_a_current_event_that_was_written_later() {
+        let f = factory();
+        let current: TimelineEvent =
+            f.text_msg("new").server_ts(2000).event_id(event_id!("$new")).into();
+
+        // More events than are compared arrived after the current one.
+        let mut events = vec![current.clone()];
+        for nth in 0..60u32 {
+            events.push(
+                f.text_msg("old")
+                    .server_ts(1000 + u64::from(nth))
+                    .event_id(EventId::parse(format!("$old{nth}")).unwrap())
+                    .into(),
+            );
+        }
+
+        let value =
+            new_remote_with(events, LatestEventValue::Remote(current), &MessageFilter::default())
+                .await;
+
+        assert_eq!(event_id_and_timestamp(value), (owned_event_id!("$new"), 2000));
+    }
+
+    #[async_test]
+    async fn test_remote_edit_has_the_timestamp_of_the_original() {
+        let f = factory();
+        let edit = |id: &EventId, timestamp: u64| {
+            f.text_msg("* edited")
+                .edit(event_id!("$ev0"), RoomMessageEventContent::text_plain("edited").into())
+                .server_ts(timestamp)
+                .event_id(id)
+                .into()
+        };
+
+        let value = new_remote_with(
+            vec![
+                f.text_msg("hello").server_ts(1000).event_id(event_id!("$ev0")).into(),
+                edit(event_id!("$edit0"), 5000),
+            ],
+            LatestEventValue::None,
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_eq!(event_id_and_timestamp(value.clone()), (owned_event_id!("$edit0"), 1000));
+
+        // It's still the case when the edited event is edited again.
+        let value = new_remote_with(
+            vec![
+                f.text_msg("hello").server_ts(1000).event_id(event_id!("$ev0")).into(),
+                edit(event_id!("$edit0"), 5000),
+                edit(event_id!("$edit1"), 6000),
+            ],
+            value.unwrap(),
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_eq!(event_id_and_timestamp(value), (owned_event_id!("$edit1"), 1000));
+    }
+
+    #[async_test]
+    async fn test_remote_erases_a_current_event_that_does_not_count() {
+        let f = factory();
+        let topic: TimelineEvent = f.room_topic("topic").event_id(event_id!("$topic")).into();
+
+        // Such a value could be stored by a previous version.
+        let value = new_remote_with(
+            vec![topic.clone(), f.room_name("name").event_id(event_id!("$name")).into()],
+            LatestEventValue::Remote(topic),
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_matches!(value, Some(LatestEventValue::None));
+    }
+
+    #[async_test]
+    async fn test_remote_erases_an_accepted_invite() {
+        let value = new_remote_with(
+            vec![factory().room_topic("topic").event_id(event_id!("$topic")).into()],
+            LatestEventValue::RemoteInvite { event_id: None, inviter: None },
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_matches!(value, Some(LatestEventValue::None));
+    }
+
+    #[async_test]
+    async fn test_remote_erases_a_redacted_event_followed_by_another_event() {
+        let f = factory();
+
+        let value = new_remote_with(
+            vec![
+                f.redaction(event_id!("$ev0")).event_id(event_id!("$redaction")).into(),
+                f.room_topic("topic").event_id(event_id!("$topic")).into(),
+            ],
+            LatestEventValue::Remote(remote_room_message(event_id!("$ev0"), "hello")),
+            &MessageFilter::default(),
+        )
+        .await;
+
+        assert_matches!(value, Some(LatestEventValue::None));
+    }
+
+    #[async_test]
+    async fn test_remote_skips_a_notice_of_a_service_member() {
+        let f = factory();
+        let bot = user_id!("@bot:matrix.org");
+        let message_filter = MessageFilter::new([bot.to_owned()].into(), None);
+
+        let value = new_remote_with(
+            vec![
+                f.text_msg("hello").server_ts(1000).event_id(event_id!("$ev0")).into(),
+                f.notice("connected")
+                    .sender(bot)
+                    .server_ts(2000)
+                    .event_id(event_id!("$ev1"))
+                    .into(),
+            ],
+            LatestEventValue::None,
+            &message_filter,
+        )
+        .await;
+
+        assert_eq!(event_id_and_timestamp(value), (owned_event_id!("$ev0"), 1000));
+
+        // The one of another member counts.
+        let value = new_remote_with(
+            vec![
+                f.text_msg("hello").server_ts(1000).event_id(event_id!("$ev0")).into(),
+                f.notice("hi").server_ts(2000).event_id(event_id!("$ev1")).into(),
+            ],
+            LatestEventValue::None,
+            &message_filter,
+        )
+        .await;
+
+        assert_eq!(event_id_and_timestamp(value), (owned_event_id!("$ev1"), 2000));
     }
 }

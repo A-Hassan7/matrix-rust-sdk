@@ -15,12 +15,12 @@
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
-use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
+use ruma::{EventId, OwnedEventId};
 use tokio::sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tracing::{debug, error, instrument, warn};
 
 use super::{
-    LatestEvent, filter_timeline_event,
+    LatestEvent, MessageFilter, filter_timeline_event,
     latest_event::{IsLatestEventValueNone, NeedMoreEvents, With},
 };
 use crate::{
@@ -94,9 +94,6 @@ struct RoomLatestEventsState {
     room_event_cache: OnceCell<RoomEventCache>,
 
     /// The (weak) room.
-    ///
-    /// It used to to get the power-levels of the user for this room when
-    /// computing the latest events.
     weak_room: WeakRoom,
 }
 
@@ -151,19 +148,16 @@ impl RoomLatestEventsWriteGuard {
     /// Update the latest events for the room and its threads, based on the
     /// event cache data.
     pub async fn update_with_event_cache(&mut self) {
-        // Get the power levels of the user for the current room if the
-        // `WeakRoom` is still valid.
-        //
-        // Get it once for all the updates of all the latest events for this
-        // room (be the room and its threads).
         let Some(room) = self.inner.weak_room.get() else {
             // No room? Let's stop the update.
             error!(room = ?self.inner.weak_room, "Room is unknown");
 
             return;
         };
-        let own_user_id = room.own_user_id();
-        let power_levels = room.power_levels().await.ok();
+
+        // Get it once for all the updates of all the latest events for this
+        // room (be the room and its threads).
+        let message_filter = MessageFilter::for_room(&room);
 
         let inner = &mut *self.inner;
         let for_the_room = &mut inner.for_the_room;
@@ -193,40 +187,28 @@ impl RoomLatestEventsWriteGuard {
         // the room's history in the background until a suitable event
         // surfaces.
         if matches!(
-            for_the_room
-                .update_with_event_cache(room_event_cache, own_user_id, power_levels.as_ref())
-                .await,
+            for_the_room.update_with_event_cache(room_event_cache, &message_filter).await,
             NeedMoreEvents::Yes
         ) {
-            Self::back_paginate_for_candidate(
-                &room,
-                &inner.event_cache,
-                own_user_id,
-                power_levels.as_ref(),
-            );
+            Self::back_paginate_for_candidate(&room, &inner.event_cache, message_filter.clone());
         }
 
         for latest_event in per_thread.values_mut() {
-            latest_event
-                .update_with_event_cache(room_event_cache, own_user_id, power_levels.as_ref())
-                .await;
+            latest_event.update_with_event_cache(room_event_cache, &message_filter).await;
         }
     }
 
     /// Update the latest events for the room and its threads, based on the send
     /// queue update.
     pub async fn update_with_send_queue(&mut self, send_queue_update: &RoomSendQueueUpdate) {
-        // Get the power levels of the user for the current room if the
-        // `WeakRoom` is still valid.
-        //
-        // Get it once for all the updates of all the latest events for this
-        // room (be the room and its threads).
         let Some(room) = self.inner.weak_room.get() else {
             // No room? Let's stop the update.
             return;
         };
-        let own_user_id = room.own_user_id();
-        let power_levels = room.power_levels().await.ok();
+
+        // Get it once for all the updates of all the latest events for this
+        // room (be the room and its threads).
+        let message_filter = MessageFilter::for_room(&room);
 
         let inner = &mut *self.inner;
         let for_the_room = &mut inner.for_the_room;
@@ -253,22 +235,12 @@ impl RoomLatestEventsWriteGuard {
         };
 
         for_the_room
-            .update_with_send_queue(
-                send_queue_update,
-                room_event_cache,
-                own_user_id,
-                power_levels.as_ref(),
-            )
+            .update_with_send_queue(send_queue_update, room_event_cache, &message_filter)
             .await;
 
         for latest_event in per_thread.values_mut() {
             latest_event
-                .update_with_send_queue(
-                    send_queue_update,
-                    room_event_cache,
-                    own_user_id,
-                    power_levels.as_ref(),
-                )
+                .update_with_send_queue(send_queue_update, room_event_cache, &message_filter)
                 .await;
         }
     }
@@ -301,15 +273,11 @@ impl RoomLatestEventsWriteGuard {
     fn back_paginate_for_candidate(
         room: &Room,
         event_cache: &EventCache,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: MessageFilter,
     ) {
         let Some(queue) = event_cache.back_pagination_queue() else {
             return;
         };
-
-        let own_user_id = own_user_id.to_owned();
-        let power_levels = power_levels.cloned();
 
         // This filters each batch to spot a candidate and `Builder::new_remote`
         // filters the same events again when it computes the value afterwards.
@@ -317,9 +285,10 @@ impl RoomLatestEventsWriteGuard {
         // newer than it and a stop condition only ever sees the batch it just
         // loaded.
         let stop = move |outcome: &BackPaginationOutcome| {
-            let found = outcome.events.iter().any(|event| {
-                filter_timeline_event(event, None, &own_user_id, power_levels.as_ref()).is_break()
-            });
+            let found = outcome
+                .events
+                .iter()
+                .any(|event| filter_timeline_event(event, None, &message_filter).is_break());
 
             if found { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         };

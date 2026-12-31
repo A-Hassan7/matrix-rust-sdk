@@ -29,6 +29,7 @@ use matrix_sdk::{
     cross_process_lock::CrossProcessLockConfig as SdkCrossProcessLockConfig,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     event_cache::EventCacheError,
+    latest_events::RestrictedMessageTypes,
     media::MediaFetcher,
     ruma::{ServerName, UserId},
     sliding_sync::{
@@ -160,6 +161,7 @@ pub struct ClientBuilder {
     enable_share_history_on_invite: bool,
     disable_well_known_lookup: bool,
     enable_automatic_back_pagination: bool,
+    restricted_message_types: Option<RestrictedMessageTypes>,
     request_config: Option<RequestConfig>,
     #[cfg(feature = "experimental-search")]
     search_index_store: Option<SearchIndexStoreKind>,
@@ -211,6 +213,7 @@ impl ClientBuilder {
             enable_share_history_on_invite: false,
             disable_well_known_lookup: false,
             enable_automatic_back_pagination: false,
+            restricted_message_types: None,
             request_config: Default::default(),
             threading_support: ThreadingSupport::Disabled,
             #[cfg(feature = "experimental-search")]
@@ -453,6 +456,22 @@ impl ClientBuilder {
         Arc::new(builder)
     }
 
+    /// Set message types that only count as messages, for the latest event of a
+    /// room and for its number of unread messages, if they are listed.
+    ///
+    /// They are all the types that start with `prefix`. The ones that count are
+    /// listed in `counted`, without the prefix. An entry includes everything
+    /// below it: `media` includes `media.photo`.
+    pub fn restricted_message_types(
+        self: Arc<Self>,
+        prefix: String,
+        counted: Vec<String>,
+    ) -> Arc<Self> {
+        let mut builder = unwrap_or_clone_arc(self);
+        builder.restricted_message_types = Some(RestrictedMessageTypes { prefix, counted });
+        Arc::new(builder)
+    }
+
     /// Add a default request config to this client.
     pub fn request_config(self: Arc<Self>, config: RequestConfig) -> Arc<Self> {
         let mut builder = unwrap_or_clone_arc(self);
@@ -599,6 +618,10 @@ impl ClientBuilder {
             .with_enable_automatic_back_pagination(builder.enable_automatic_back_pagination)
             .with_event_cache(!builder.system_is_memory_constrained)
             .disable_well_known_lookup(builder.disable_well_known_lookup);
+
+        if let Some(types) = builder.restricted_message_types {
+            inner_builder = inner_builder.with_restricted_message_types(types);
+        }
 
         match builder.sliding_sync_version_builder {
             SlidingSyncVersionBuilder::None => {

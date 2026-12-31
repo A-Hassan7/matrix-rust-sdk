@@ -23,9 +23,10 @@ pub use matrix_sdk_base::latest_event::{
     LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue,
 };
 use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
-use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
+use ruma::{EventId, OwnedEventId};
 use tracing::{error, info, instrument, trace, warn};
 
+use super::MessageFilter;
 use crate::{Room, event_cache::RoomEventCache, room::WeakRoom, send_queue::RoomSendQueueUpdate};
 
 /// Whether back-paginating a room could give its latest event a value it cannot
@@ -97,20 +98,28 @@ impl LatestEvent {
     /// event cache if there is no [`LatestEventValue`] to be compute from the
     /// send queue. Indeed, anything coming from the send queue has the priority
     /// over the anything coming from the event cache. We believe it provides a
-    /// better user experience.
+    /// better user experience. The exception is an event that cannot be sent:
+    /// it may stay for long, and must not hide the newer events of the room.
     ///
     /// Returns whether back-paginating the room could yield a value that can't
     /// be computed from what's in memory or stored.
     pub async fn update_with_event_cache(
         &mut self,
         room_event_cache: &RoomEventCache,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: &MessageFilter,
     ) -> NeedMoreEvents {
         if self.buffer_of_values_for_local_events.is_empty().not() {
             // At least one `LatestEventValue` exists for local events (i.e.
             // coming from the send queue). In this case, we don't overwrite the
-            // current value with a newly computed one from the event cache.
+            // current value with a newly computed one from the event cache,
+            // unless the local event cannot be sent.
+            if let Some((_, value @ LatestEventValue::LocalCannotBeSent(_))) =
+                self.buffer_of_values_for_local_events.last()
+            {
+                let value = value.clone();
+                self.update_with_unsendable(value, room_event_cache, message_filter).await;
+            }
+
             return NeedMoreEvents::No;
         }
 
@@ -118,8 +127,7 @@ impl LatestEvent {
         let (new_value, need_more_events) = Builder::new_remote(
             room_event_cache,
             current_event,
-            own_user_id,
-            power_levels,
+            message_filter,
             MAX_STORED_CHUNKS_TO_SCAN,
         )
         .await;
@@ -139,8 +147,7 @@ impl LatestEvent {
         &mut self,
         send_queue_update: &RoomSendQueueUpdate,
         room_event_cache: &RoomEventCache,
-        own_user_id: &UserId,
-        power_levels: Option<&RoomPowerLevels>,
+        message_filter: &MessageFilter,
     ) {
         let current_event = self.current_value.get().await;
         let new_value = Builder::new_local(
@@ -148,16 +155,44 @@ impl LatestEvent {
             &mut self.buffer_of_values_for_local_events,
             room_event_cache,
             current_event,
-            own_user_id,
-            power_levels,
+            message_filter,
         )
         .await;
 
         trace!(value = ?new_value, "Computed a local `LatestEventValue`");
 
-        if let Some(new_value) = new_value {
-            self.update(new_value).await;
+        match new_value {
+            Some(new_value @ LatestEventValue::LocalCannotBeSent(_)) => {
+                self.update_with_unsendable(new_value, room_event_cache, message_filter).await;
+            }
+            Some(new_value) => self.update(new_value).await,
+            None => {}
         }
+    }
+
+    /// Update the inner latest event value with a local event that cannot be
+    /// sent, or with the latest remote event if it's newer.
+    async fn update_with_unsendable(
+        &mut self,
+        local_value: LatestEventValue,
+        room_event_cache: &RoomEventCache,
+        message_filter: &MessageFilter,
+    ) {
+        let (remote_value, _) = Builder::new_remote(
+            room_event_cache,
+            LatestEventValue::None,
+            message_filter,
+            MAX_STORED_CHUNKS_TO_SCAN,
+        )
+        .await;
+
+        self.update(match remote_value {
+            Some(remote_value) if remote_value.timestamp() > local_value.timestamp() => {
+                remote_value
+            }
+            _ => local_value,
+        })
+        .await;
     }
 
     /// Update the inner latest event value, based on the room info.
@@ -253,6 +288,8 @@ impl LatestEvent {
                 (previous, new) => match (previous.event_id(), new.event_id()) {
                     (Some(previous_event_id), Some(new_event_id)) => {
                         previous_event_id != new_event_id
+                            // The event could not be decrypted, and now it is.
+                            || is_utd(previous) && !is_utd(new)
                     }
                     _ => true,
                 },
@@ -290,6 +327,11 @@ impl LatestEvent {
             error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
         }
     }
+}
+
+/// Whether the [`LatestEventValue`] is an event that can't be decrypted.
+fn is_utd(value: &LatestEventValue) -> bool {
+    matches!(value, LatestEventValue::Remote(event) if event.kind.is_utd())
 }
 
 /// Semantic type similar to a tuple where the left part is the main result and
@@ -343,15 +385,11 @@ pub(super) type IsLatestEventValueNone = bool;
 /// Only meant to benchmark [`Builder::new_remote`].
 #[cfg(feature = "testing")]
 #[doc(hidden)]
-pub async fn bench_new_remote(
-    room_event_cache: &RoomEventCache,
-    own_user_id: &UserId,
-) -> Option<LatestEventValue> {
+pub async fn bench_new_remote(room_event_cache: &RoomEventCache) -> Option<LatestEventValue> {
     Builder::new_remote(
         room_event_cache,
         LatestEventValue::None,
-        own_user_id,
-        None,
+        &MessageFilter::default(),
         MAX_STORED_CHUNKS_TO_SCAN,
     )
     .await
@@ -365,6 +403,7 @@ mod tests_latest_event {
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
         RoomInfoNotableUpdateReasons, RoomState,
+        deserialized_responses::{TimelineEvent, UnableToDecryptInfo, UnableToDecryptReason},
         event_cache::store::{EventCacheStore, MemoryStore},
         latest_event::RemoteLatestEventValue,
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
@@ -375,13 +414,21 @@ mod tests_latest_event {
     use ruma::{
         MilliSecondsSinceUnixEpoch, OwnedTransactionId, event_id,
         events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
-        owned_event_id, owned_room_id, owned_user_id, room_id, user_id,
+        owned_event_id, owned_room_id, owned_user_id, room_id,
+        serde::Raw,
+        user_id,
     };
+    use serde_json::json;
     use stream_assert::{assert_next_matches, assert_pending};
     use tokio::task::yield_now;
 
-    use super::{super::local_room_message, LatestEvent, LatestEventValue, With};
+    use super::{
+        super::local_room_message, LatestEvent, LatestEventValue, LocalLatestEventValue,
+        MessageFilter, With,
+    };
     use crate::{
+        Client,
+        event_cache::RoomEventCache,
         room::WeakRoom,
         send_queue::{LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueUpdate, SendHandle},
         test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
@@ -692,7 +739,9 @@ mod tests_latest_event {
         // First, let's create a `LatestEventValue` from the event cache. It
         // must work.
         {
-            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(_));
         }
@@ -709,7 +758,9 @@ mod tests_latest_event {
                 content,
             });
 
-            latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_send_queue(&update, &room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(
                 latest_event.current_value.get().await,
@@ -721,7 +772,9 @@ mod tests_latest_event {
         // Nothing must happen, it cannot overwrite the current
         // `LatestEventValue` because the local event isn't sent yet.
         {
-            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(
                 latest_event.current_value.get().await,
@@ -737,7 +790,9 @@ mod tests_latest_event {
                 event_id: owned_event_id!("$ev1"),
             };
 
-            latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_send_queue(&update, &room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(
                 latest_event.current_value.get().await,
@@ -748,7 +803,9 @@ mod tests_latest_event {
         // Finally, let's create a `LatestEventValue` from the event cache.
         // _Now_ it's possible, because there is no more local events.
         {
-            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(_));
         }
@@ -812,7 +869,9 @@ mod tests_latest_event {
 
         // Let's create a `LatestEventValue` from the event cache. It must work.
         {
-            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(
                 latest_event.current_value.get().await,
@@ -836,7 +895,9 @@ mod tests_latest_event {
 
             yield_now().await;
 
-            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+            latest_event
+                .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                .await;
 
             assert_matches!(
                 latest_event.current_value.get().await,
@@ -904,7 +965,9 @@ mod tests_latest_event {
             // Generate a new `LatestEventValue`.
             {
                 let mut latest_event = LatestEvent::new(&weak_room, None);
-                latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+                latest_event
+                    .update_with_event_cache(&room_event_cache, &MessageFilter::default())
+                    .await;
 
                 assert_matches!(
                     latest_event.current_value.get().await,
@@ -941,5 +1004,133 @@ mod tests_latest_event {
 
             assert_matches!(latest_event, LatestEventValue::Remote(_));
         }
+    }
+
+    /// The setup of the tests below: a room with a message, `$ev0`, written at
+    /// 1000.
+    async fn room_with_a_message() -> (MatrixMockServer, Client, RoomEventCache, EventFactory) {
+        let room_id = room_id!("!r0");
+        let event_factory = EventFactory::new().sender(user_id!("@bob:matrix.org")).room(room_id);
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        client.event_cache().unwrap();
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    event_factory.text_msg("hello").server_ts(1000).event_id(event_id!("$ev0")),
+                ),
+            )
+            .await;
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room_id).await.unwrap();
+
+        (server, client, room_event_cache, event_factory)
+    }
+
+    fn unsendable_message(timestamp: u32) -> LatestEventValue {
+        LatestEventValue::LocalCannotBeSent(LocalLatestEventValue {
+            timestamp: MilliSecondsSinceUnixEpoch(timestamp.into()),
+            content: SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+                RoomMessageEventContent::text_plain("not sent"),
+            ))
+            .unwrap(),
+        })
+    }
+
+    #[async_test]
+    async fn test_an_unsendable_event_does_not_hide_newer_events() {
+        let room_id = room_id!("!r0");
+        let (server, client, room_event_cache, event_factory) = room_with_a_message().await;
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let mut latest_event = With::inner(LatestEvent::new(&weak_room, None));
+
+        // The local event is newer than `$ev0`.
+        latest_event
+            .buffer_of_values_for_local_events
+            .push(OwnedTransactionId::from("txnid0"), unsendable_message(2000));
+        latest_event.update_with_event_cache(&room_event_cache, &MessageFilter::default()).await;
+
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalCannotBeSent(_)
+        );
+
+        // Another event arrives, which is newer than the local one.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    event_factory.text_msg("world").server_ts(3000).event_id(event_id!("$ev1")),
+                ),
+            )
+            .await;
+        latest_event.update_with_event_cache(&room_event_cache, &MessageFilter::default()).await;
+
+        assert_eq!(
+            latest_event.current_value.get().await.event_id().as_deref(),
+            Some(event_id!("$ev1"))
+        );
+    }
+
+    #[async_test]
+    async fn test_an_event_that_becomes_readable_is_updated() {
+        let room_id = room_id!("!r0");
+        let (_server, client, room_event_cache, _) = room_with_a_message().await;
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let mut latest_event = With::inner(LatestEvent::new(&weak_room, None));
+
+        // `$ev0` could not be decrypted the last time.
+        let unreadable = TimelineEvent::from_utd(
+            Raw::from_json_string(
+                json!({
+                    "type": "m.room.encrypted",
+                    "event_id": "$ev0",
+                    "sender": "@bob:matrix.org",
+                    "origin_server_ts": 1000,
+                    "content": {
+                        "algorithm": "m.megolm.v1.aes-sha2",
+                        "ciphertext": "",
+                        "session_id": "s",
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            UnableToDecryptInfo {
+                session_id: Some("s".to_owned()),
+                reason: UnableToDecryptReason::MalformedEncryptedEvent,
+            },
+        );
+        latest_event.update(LatestEventValue::Remote(unreadable)).await;
+
+        // Now it can.
+        latest_event.update_with_event_cache(&room_event_cache, &MessageFilter::default()).await;
+
+        assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(event) => {
+            assert_eq!(event.event_id(), Some(event_id!("$ev0")));
+            assert!(event.kind.is_utd().not());
+        });
+    }
+
+    #[async_test]
+    async fn test_an_accepted_invite_is_replaced() {
+        let room_id = room_id!("!r0");
+        let (_server, client, room_event_cache, _) = room_with_a_message().await;
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let mut latest_event = With::inner(LatestEvent::new(&weak_room, None));
+        latest_event.update(LatestEventValue::RemoteInvite { event_id: None, inviter: None }).await;
+
+        latest_event.update_with_event_cache(&room_event_cache, &MessageFilter::default()).await;
+
+        assert_eq!(
+            latest_event.current_value.get().await.event_id().as_deref(),
+            Some(event_id!("$ev0"))
+        );
     }
 }

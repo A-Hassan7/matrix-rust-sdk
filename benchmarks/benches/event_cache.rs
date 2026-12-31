@@ -467,7 +467,7 @@ fn find_latest_event(c: &mut Criterion) {
                 BenchmarkId::new(format!("Latest event new_remote[{store_name}]"), scenario),
                 |bencher| {
                     bencher.to_async(&runtime).iter(|| async {
-                        let value = bench_new_remote(&room_event_cache, own_user_id).await;
+                        let value = bench_new_remote(&room_event_cache).await;
                         assert_matches!(value, Some(LatestEventValue::Remote(_)));
                     })
                 },
