@@ -19,11 +19,12 @@ use eyeball_im::VectorDiff;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk_test::{User, async_test, sync_timeline_event};
 use ruma::{
+    event_id,
     events::{
         AnySyncTimelineEvent, MessageLikeEventType, StateEventType, TimelineEventType,
         room::{
             member::MembershipState,
-            message::{MessageType, RedactedRoomMessageEventContent},
+            message::{MessageType, RedactedRoomMessageEventContent, RoomMessageEventContent},
         },
     },
     mxc_uri,
@@ -92,6 +93,51 @@ async fn test_default_filter() {
     // TODO: After adding raw timeline items, check for one here.
 
     assert_eq!(timeline.controller.items().await.len(), 4);
+}
+
+#[async_test]
+async fn test_default_filter_keeps_bridge_notices() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+
+    let custom_message = |msgtype: &str| {
+        let msgtype =
+            MessageType::new(msgtype, "A photo is missing".to_owned(), Default::default()).unwrap();
+        f.event(RoomMessageEventContent::new(msgtype)).sender(User::Alice)
+    };
+
+    // Other types that aren't known are still dropped.
+    for msgtype in ["org.example.notice.media", "com.witly.other", "com.witly.noticeable"] {
+        timeline.handle_live_event(custom_message(msgtype)).await;
+    }
+    assert!(timeline.get_event_items().await.is_empty());
+
+    // A notice is a message, with its type and text.
+    let msgtype = "com.witly.notice.media_failed.photo";
+    timeline.handle_live_event(custom_message(msgtype).event_id(event_id!("$notice"))).await;
+
+    let items = timeline.get_event_items().await;
+    assert_eq!(items.len(), 1);
+    assert_let!(Some(message) = items[0].as_event().unwrap().content().as_message());
+    assert_eq!(message.msgtype().msgtype(), msgtype);
+    assert_eq!(message.body(), "A photo is missing");
+    assert!(!message.is_edited());
+
+    // What it stands for can take its place.
+    timeline
+        .handle_live_event(
+            f.text_msg("* Here it is")
+                .sender(User::Alice)
+                .edit(event_id!("$notice"), MessageType::text_plain("Here it is").into()),
+        )
+        .await;
+
+    let items = timeline.get_event_items().await;
+    assert_eq!(items.len(), 1);
+    assert_let!(Some(message) = items[0].as_event().unwrap().content().as_message());
+    assert_let!(MessageType::Text(text) = message.msgtype());
+    assert_eq!(text.body, "Here it is");
+    assert!(message.is_edited());
 }
 
 #[async_test]

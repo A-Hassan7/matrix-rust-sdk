@@ -281,6 +281,10 @@ impl Default for TimelineSettings {
     }
 }
 
+/// The start of the `msgtype` of the notices that our bridges write. A client
+/// can't show them if the default filter drops them.
+const BRIDGE_NOTICE_PREFIX: &str = "com.witly.notice.";
+
 /// The default event filter for
 /// [`crate::timeline::TimelineBuilder::event_filter`].
 ///
@@ -337,7 +341,7 @@ pub fn default_event_filter(event: &AnySyncTimelineEvent, rules: &RoomVersionRul
                                 | MessageType::VerificationRequest(_) => true,
                                 #[cfg(feature = "unstable-msc4274")]
                                 MessageType::Gallery(_) => true,
-                                _ => false,
+                                _ => content.msgtype.msgtype().starts_with(BRIDGE_NOTICE_PREFIX),
                             }
                         }
 
