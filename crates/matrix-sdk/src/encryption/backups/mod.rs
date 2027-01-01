@@ -655,7 +655,7 @@ impl Backups {
     /// Create a backup version on the homeserver which uses the given key, but
     /// only if the homeserver says that there is no backup.
     ///
-    /// This only creates the backup on the homeserver, use
+    /// This only creates the backup and remembers its key and version, use
     /// [`Backups::maybe_enable_backups()`] to start using it.
     ///
     /// Returns whether a backup has been created.
@@ -683,9 +683,43 @@ impl Backups {
         }
 
         self.client.inner.e2ee.backup_state.clear_backup_exists_on_server();
-        self.client.send(create_backup_version::v3::Request::new(algorithm)).await?;
+        let response = self.client.send(create_backup_version::v3::Request::new(algorithm)).await?;
+
+        // Keep the key. If another device replaces the one in secret storage,
+        // this might be the only place that has it.
+        self.handle_deleted_backup_version(olm_machine).await?;
+        olm_machine
+            .backup_machine()
+            .save_decryption_key(Some(decryption_key.to_owned()), Some(response.version))
+            .await?;
 
         Ok(true)
+    }
+
+    /// Whether this device uses the given backup version, with the key that
+    /// belongs to it.
+    pub(crate) async fn uses_version(
+        &self,
+        version: &str,
+        backup_info: &RoomKeyBackupInfo,
+    ) -> Result<bool, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let backup_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?.backup_machine();
+        let keys = backup_machine.get_backup_keys().await?;
+
+        Ok(backup_machine.enabled().await
+            && keys.backup_version.as_deref() == Some(version)
+            && keys.decryption_key.is_some_and(|key| key.backup_key_matches(backup_info)))
+    }
+
+    /// Stop using the current backup and forget which room keys are in it, so
+    /// that all of them get uploaded once the backup is enabled again.
+    pub(crate) async fn forget_uploaded_room_keys(&self) -> Result<(), Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+
+        let olm_machine = self.client.olm_machine().await;
+
+        self.handle_deleted_backup_version(olm_machine.as_ref().ok_or(Error::NoOlmMachine)?).await
     }
 
     /// Get info about the currently active backup from the server.

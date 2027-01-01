@@ -373,8 +373,22 @@ impl SecretStorageKey {
     /// The key is derived with HKDF-SHA-256, like the keys that encrypt the
     /// individual secrets, but for a different purpose. The secret storage key
     /// can't be computed from it.
-    pub fn derive_backup_decryption_key(&self) -> BackupDecryptionKey {
+    ///
+    /// Returns `None` if the description of this key has nothing to check the
+    /// key against. The key could be mistyped then, and so would be the derived
+    /// one.
+    pub fn derive_backup_decryption_key(&self) -> Option<BackupDecryptionKey> {
         const INFO: &[u8] = b"org.matrix.rust-sdk.derived_backup_decryption_key.v1";
+
+        let is_checked = matches!(
+            &self.storage_key_info.algorithm,
+            SecretStorageEncryptionAlgorithm::V1AesHmacSha2(properties)
+                if properties.iv.is_some() && properties.mac.is_some()
+        );
+
+        if !is_checked {
+            return None;
+        }
 
         let mut key = Box::new([0u8; BackupDecryptionKey::KEY_SIZE]);
 
@@ -382,7 +396,7 @@ impl SecretStorageKey {
             .expand(INFO, key.as_mut_slice())
             .expect("We should be able to expand 32 bytes of output key material.");
 
-        BackupDecryptionKey { inner: key }
+        Some(BackupDecryptionKey { inner: key })
     }
 
     /// Restore a [`SecretStorageKey`] from the given input and the description
@@ -663,13 +677,23 @@ mod test {
         // Devices with different versions of this code must agree on the key,
         // so it must never change.
         assert_eq!(
-            key(0).derive_backup_decryption_key().to_base64(),
+            key(0).derive_backup_decryption_key().unwrap().to_base64(),
             "+Dyuf6AglbnZsFCu+ph2ZjQimyx2OkM7kc/pUsoGPl4"
         );
         assert_ne!(
-            key(0).derive_backup_decryption_key().to_base64(),
-            key(1).derive_backup_decryption_key().to_base64()
+            key(0).derive_backup_decryption_key().unwrap().to_base64(),
+            key(1).derive_backup_decryption_key().unwrap().to_base64()
         );
+
+        // Without the MAC we can't tell if the key is the right one.
+        let mut unchecked = key(0);
+        let SecretStorageEncryptionAlgorithm::V1AesHmacSha2(properties) =
+            &mut unchecked.storage_key_info.algorithm
+        else {
+            panic!("unexpected algorithm");
+        };
+        properties.mac = None;
+        assert!(unchecked.derive_backup_decryption_key().is_none());
     }
 
     #[test]

@@ -111,12 +111,12 @@ pub enum MissingBackupOutcome {
     /// access to the backup yet, call the method again.
     KeyNotStored,
     /// The homeserver has a backup, but neither secret storage nor this device
-    /// has its key. Nothing was changed.
+    /// has its key. Calling the method again on this device alone doesn't help.
     ///
-    /// Another device might have created the backup and might be about to store
-    /// its key.
+    /// Another device might have created the backup, and might be about to
+    /// store its key.
     KeyUnknown,
-    /// Backups are switched off for the account. Nothing was changed.
+    /// Backups are switched off for the account.
     BackupsDisabled,
 }
 

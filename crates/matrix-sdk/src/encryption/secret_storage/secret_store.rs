@@ -17,7 +17,7 @@ use std::fmt;
 use matrix_sdk_base::crypto::{CrossSigningKeyExport, secret_storage::SecretStorageKey};
 use ruma::{
     events::{
-        GlobalAccountDataEventType, secret::request::SecretName,
+        AnyGlobalAccountDataEventContent, GlobalAccountDataEventType, secret::request::SecretName,
         secret_storage::secret::SecretEventContent,
     },
     serde::Raw,
@@ -28,7 +28,7 @@ use tracing::{
     field::{debug, display},
     info, instrument, warn,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{DecryptionError, Result, SecretStorageError};
 use crate::{Client, encryption::backups::EnableBackupError};
@@ -159,40 +159,49 @@ impl SecretStore {
             .await
             .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?
         {
-            let mut secret_content = secret_content
+            let secret_content = secret_content
                 .deserialize_as_unchecked::<SecretEventContent>()
                 .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?;
 
-            // The `SecretEventContent` contains a map from the secret storage
-            // key ID to the ciphertext. Let's try to find a secret which was
-            // encrypted using our [`SecretStorageKey`].
-            if let Some(secret_content) = secret_content.encrypted.remove(self.key.key_id()) {
-                // We found a secret we should be able to decrypt, let's try to
-                // do so.
-                let decrypted = self
-                    .key
-                    .decrypt(
-                        &secret_content.deserialize_as().map_err(|e| {
-                            SecretStorageError::into_import_error(secret_name.clone(), e)
-                        })?,
-                        &secret_name,
-                    )
-                    .map_err(DecryptionError::from)
-                    .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?;
-
-                let secret = String::from_utf8(decrypted)
-                    .map_err(DecryptionError::from)
-                    .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?;
-
-                Ok(Some(secret))
-            } else {
-                // We did not find a secret which was encrypted using our
-                // [`SecretStorageKey`], no need to try to decrypt.
-                Ok(None)
-            }
+            self.decrypt_secret(&secret_name, &secret_content)
         } else {
             Ok(None)
         }
+    }
+
+    /// Decrypt the secret in the given content which was encrypted using our
+    /// [`SecretStorageKey`], if there is one.
+    fn decrypt_secret(
+        &self,
+        secret_name: &SecretName,
+        secret_content: &SecretEventContent,
+    ) -> Result<Option<String>> {
+        // The `SecretEventContent` contains a map from the secret storage
+        // key ID to the ciphertext. Let's try to find a secret which was
+        // encrypted using our [`SecretStorageKey`].
+        let Some(secret_content) = secret_content.encrypted.get(self.key.key_id()) else {
+            // We did not find a secret which was encrypted using our
+            // [`SecretStorageKey`], no need to try to decrypt.
+            return Ok(None);
+        };
+
+        // We found a secret we should be able to decrypt, let's try to do so.
+        let decrypted = self
+            .key
+            .decrypt(
+                &secret_content
+                    .deserialize_as()
+                    .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?,
+                secret_name,
+            )
+            .map_err(DecryptionError::from)
+            .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?;
+
+        let secret = String::from_utf8(decrypted)
+            .map_err(DecryptionError::from)
+            .map_err(|e| SecretStorageError::into_import_error(secret_name.clone(), e))?;
+
+        Ok(Some(secret))
     }
 
     /// Store a secret in the homeserver's account data
@@ -233,6 +242,49 @@ impl SecretStore {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn put_secret(&self, secret_name: impl Into<SecretName>, secret: &str) -> Result<()> {
+        self.update_secret(secret_name.into(), secret, |_| Ok(true)).await?;
+
+        Ok(())
+    }
+
+    /// Like [`SecretStore::put_secret()`], but only if the secret we have
+    /// stored still is the one the given function expects.
+    ///
+    /// The homeserver can't check this for us, so another device can still
+    /// change the secret between our last look at it and our request.
+    ///
+    /// Returns whether the secret has been stored.
+    pub(crate) async fn replace_secret(
+        &self,
+        secret_name: SecretName,
+        secret: &str,
+        is_expected: impl FnOnce(Option<&str>) -> bool,
+    ) -> Result<bool> {
+        self.update_secret(secret_name.clone(), secret, |content| {
+            let current = match content {
+                Some(content) => {
+                    let content =
+                        content.deserialize_as_unchecked::<SecretEventContent>().map_err(|e| {
+                            SecretStorageError::into_import_error(secret_name.clone(), e)
+                        })?;
+                    self.decrypt_secret(&secret_name, &content)?.map(Zeroizing::new)
+                }
+                None => None,
+            };
+
+            Ok(is_expected(current.as_ref().map(|secret| secret.as_str())))
+        })
+        .await
+    }
+
+    /// Store a secret if the given function, which gets the existing account
+    /// data event, returns `true`.
+    async fn update_secret(
+        &self,
+        secret_name: SecretName,
+        secret: &str,
+        should_store: impl FnOnce(Option<&Raw<AnyGlobalAccountDataEventContent>>) -> Result<bool>,
+    ) -> Result<bool> {
         // This function does a read/update/store of an account data event
         // stored on the homeserver. We first fetch the existing account data
         // event, the event contains a map which gets updated by this method,
@@ -251,13 +303,17 @@ impl SecretStore {
         // performance critical method.
         let _guard = self.client.locks().store_secret_lock.lock().await;
 
-        let secret_name = secret_name.into();
         let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
 
+        let existing_content =
+            self.client.account().fetch_account_data(event_type.to_owned()).await?;
+
+        if !should_store(existing_content.as_ref())? {
+            return Ok(false);
+        }
+
         // Get the existing account data event or create a new empty one.
-        let mut secret_content = if let Some(secret_content) =
-            self.client.account().fetch_account_data(event_type.to_owned()).await?
-        {
+        let mut secret_content = if let Some(secret_content) = existing_content {
             secret_content
                 .deserialize_as_unchecked::<SecretEventContent>()
                 .unwrap_or_else(|_| SecretEventContent::new(Default::default()))
@@ -279,7 +335,7 @@ impl SecretStore {
         // been inserted.
         self.client.account().set_account_data_raw(event_type, secret_content).await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Get all the well-known private parts/keys of the [`OwnUserIdentity`] as

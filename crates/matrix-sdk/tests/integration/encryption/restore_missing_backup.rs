@@ -27,6 +27,7 @@ use matrix_sdk::{
             },
             RecoveryError,
         },
+        secret_storage::SecretStorageError,
     },
     test_utils::client::mock_session_tokens,
 };
@@ -70,6 +71,8 @@ struct Backup {
     keys: BTreeMap<String, Value>,
 }
 
+type Hook = Box<dyn FnOnce(&mut State) + Send>;
+
 #[derive(Default)]
 struct State {
     account_data: BTreeMap<String, Value>,
@@ -89,10 +92,23 @@ struct State {
     /// many, as if it had asked at the same time as the other device.
     blind_until_created: usize,
     created_by: BTreeMap<String, usize>,
-    /// Answer the next request for the stored key, and the next one for the
+    /// Answer this many requests for the stored key, and the next one for the
     /// backup, as if there was none.
-    hide_next_key: bool,
+    hide_key: usize,
     hide_next_backup: bool,
+    /// What happens right after the homeserver answered that there is no
+    /// backup, answered with a backup, or created one, but before the device
+    /// knows.
+    after_no_backup: Option<Hook>,
+    after_backup: Option<Hook>,
+    after_create: Option<Hook>,
+    /// How long the next answer with a backup takes.
+    delay_next_backup: Duration,
+    /// How long the answers without a backup take.
+    delay_no_backup: Duration,
+    /// Create backups for this many requests without answering them.
+    lose_create_answers: usize,
+    allow_delete: bool,
     /// Add another backup with the same key right before the next upload.
     replace_backup_on_upload: bool,
 }
@@ -161,7 +177,8 @@ impl State {
                 self.writes.push(format!("PUT {event_type}"));
                 self.account_data.insert(event_type.to_owned(), body());
                 ResponseTemplate::new(200).set_body_json(json!({}))
-            } else if event_type == BACKUP_KEY && std::mem::take(&mut self.hide_next_key) {
+            } else if event_type == BACKUP_KEY && self.hide_key > 0 {
+                self.hide_key -= 1;
                 not_found("Account data not found.")
             } else {
                 match self.account_data.get(event_type) {
@@ -177,6 +194,15 @@ impl State {
                 *self.created_by.entry(token).or_default() += 1;
                 let version = self.add_backup(body());
 
+                if let Some(hook) = self.after_create.take() {
+                    hook(self);
+                }
+
+                if self.lose_create_answers > 0 {
+                    self.lose_create_answers -= 1;
+                    return gateway_timeout();
+                }
+
                 // Give the other device time to create a backup as well.
                 let delay = if self.blind_until_created > 0 { 400 } else { 0 };
 
@@ -191,16 +217,28 @@ impl State {
 
             let created = self.created_by.get(&token).copied().unwrap_or_default();
 
-            return match self.backups.last() {
-                Some(backup) if created >= self.blind_until_created => {
-                    let mut response = backup.auth_data.clone();
-                    response["version"] = json!(backup.version);
-                    response["count"] = json!(backup.keys.len());
-                    response["etag"] = json!("etag");
-                    ResponseTemplate::new(200).set_body_json(response)
+            let visible = self.backups.last().filter(|_| created >= self.blind_until_created);
+
+            let Some(backup) = visible else {
+                if let Some(hook) = self.after_no_backup.take() {
+                    hook(self);
                 }
-                _ => not_found("No current backup version"),
+
+                return not_found("No current backup version").set_delay(self.delay_no_backup);
             };
+
+            let mut response = backup.auth_data.clone();
+            response["version"] = json!(backup.version);
+            response["count"] = json!(backup.keys.len());
+            response["etag"] = json!("etag");
+
+            if let Some(hook) = self.after_backup.take() {
+                hook(self);
+            }
+
+            return ResponseTemplate::new(200)
+                .set_body_json(response)
+                .set_delay(std::mem::take(&mut self.delay_next_backup));
         }
 
         if let Some((_, path)) = path.split_once("/room_keys/keys") {
@@ -244,7 +282,12 @@ impl State {
                 .set_body_json(json!({ "count": backup.keys.len(), "etag": "etag" }));
         }
 
-        assert_ne!(method, "DELETE", "Nothing may be deleted");
+        if method == "DELETE" {
+            assert!(self.allow_delete, "Nothing may be deleted");
+            self.backups.retain(|backup| !path.ends_with(&format!("/{}", backup.version)));
+
+            return ResponseTemplate::new(200).set_body_json(json!({}));
+        }
 
         if path.ends_with("/keys/query") {
             return ResponseTemplate::new(200).set_body_json(json!({ "device_keys": {} }));
@@ -286,10 +329,25 @@ impl Homeserver {
 
     /// Log in with the given device, or restart it if it has a store.
     async fn device(&self, name: &str, store: Option<&Path>, auto_enable_backups: bool) -> Client {
+        let requests = RequestConfig::new().disable_retry();
+        let client = self.starting_device(name, store, auto_enable_backups, requests).await;
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+
+        client
+    }
+
+    /// Like [`Homeserver::device()`], but the device might still be starting.
+    async fn starting_device(
+        &self,
+        name: &str,
+        store: Option<&Path>,
+        auto_enable_backups: bool,
+        requests: RequestConfig,
+    ) -> Client {
         let mut builder = Client::builder()
             .homeserver_url(self.server.uri())
             .server_versions([ruma::api::MatrixVersion::V1_12])
-            .request_config(RequestConfig::new().disable_retry().timeout(Duration::from_secs(5)))
+            .request_config(requests.timeout(Duration::from_secs(5)))
             .with_encryption_settings(EncryptionSettings {
                 auto_enable_backups,
                 ..Default::default()
@@ -313,7 +371,6 @@ impl Homeserver {
             })
             .await
             .unwrap();
-        client.encryption().wait_for_e2ee_initialization_tasks().await;
 
         client
     }
@@ -330,6 +387,35 @@ impl Homeserver {
         state.cut_after = None;
         state.was_cut = false;
         state.overrides.clear();
+    }
+
+    /// Let another device create a backup with a key of its own and store the
+    /// key.
+    ///
+    /// Returns a function that makes this happen, for now everything stays as
+    /// it is.
+    async fn backup_of_another_device(&self, code: &str) -> Hook {
+        let (account_data, backups) = {
+            let mut state = self.state();
+            (state.account_data.clone(), std::mem::take(&mut state.backups))
+        };
+
+        let other = self.device("OTHER", None, false).await;
+        other.encryption().backups().create().await.unwrap();
+        let store = other.encryption().secret_storage().open_secret_store(code).await.unwrap();
+        store.export_secrets().await.unwrap();
+
+        let mut state = self.state();
+        let stored_key = state.account_data[BACKUP_KEY].clone();
+        let auth_data = state.backups.pop().unwrap().auth_data;
+        state.account_data = account_data;
+        state.backups = backups;
+        state.writes.clear();
+
+        Box::new(move |state| {
+            state.account_data.insert(BACKUP_KEY.to_owned(), stored_key);
+            state.add_backup(auth_data);
+        })
     }
 
     fn override_response(&self, pattern: &str, response: ResponseTemplate) {
@@ -456,6 +542,11 @@ async fn restore(device: &Client, code: &str) -> Result<MissingBackupOutcome, Re
     device.encryption().recovery().restore_missing_backup(code).await
 }
 
+async fn stored_secret(device: &Client, code: &str, name: &str) -> Option<String> {
+    let store = device.encryption().secret_storage().open_secret_store(code).await.unwrap();
+    store.get_secret(name).await.unwrap()
+}
+
 /// Set up recovery and upload the key of a message.
 async fn set_up_recovery(homeserver: &Homeserver, device: &Client) -> (String, OldMessage) {
     let message = OldMessage::received_by(device).await;
@@ -508,8 +599,7 @@ async fn test_missing_backup_is_restored_after_the_device_noticed() {
 
     homeserver.lose_backups();
 
-    // The homeserver refuses a new room key, so the device disables backups and
-    // forgets the key.
+    // The homeserver refuses a new room key, so the device disables backups.
     let new_message = OldMessage::received_by(&device).await;
     device.encryption().backups().wait_for_steady_state().await.unwrap_err();
     assert_eq!(device.encryption().backups().state(), BackupState::Unknown);
@@ -573,8 +663,17 @@ async fn test_key_of_the_backup_is_stored_later() {
     assert!(homeserver.writes().is_empty());
 
     homeserver.reconnect();
+    let old_key = stored_secret(&device, &code, BACKUP_KEY).await;
     assert_matches!(restore(&device, &code).await, Ok(BackupExists));
-    assert_eq!(homeserver.writes(), ["PUT m.megolm_backup.v1"]);
+
+    // The replaced key is still there under another name.
+    let replaced_key = "org.matrix.rust-sdk.replaced_backup_key.2";
+    assert_eq!(
+        homeserver.writes(),
+        [format!("PUT {replaced_key}"), "PUT m.megolm_backup.v1".to_owned()]
+    );
+    assert!(old_key.is_some());
+    assert_eq!(stored_secret(&device, &code, replaced_key).await, old_key);
 
     homeserver.assert_backed_up(&[&old_message]);
     homeserver.assert_code_fits_backup(&device, &code).await;
@@ -624,7 +723,10 @@ async fn test_nothing_is_created_with_a_wrong_code() {
     homeserver.lose_backups();
 
     for wrong_code in [SecretStorageKey::new().to_base58(), "not a code".to_owned()] {
-        assert_matches!(restore(&device, &wrong_code).await, Err(RecoveryError::SecretStorage(_)));
+        assert_matches!(
+            restore(&device, &wrong_code).await,
+            Err(RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(_)))
+        );
     }
 
     assert!(homeserver.writes().is_empty());
@@ -682,8 +784,16 @@ async fn test_nothing_happens_without_a_connection() {
 
     homeserver.lose_backups();
 
-    homeserver.state().cut_after = Some((0, Cut::BeforeRequest));
-    assert_matches!(restore(&device, &code).await, Err(_));
+    // At the first request, at the one that opens secret storage, and at the
+    // one for the stored key. None of them may look like a wrong code.
+    for requests in 0..4 {
+        homeserver.state().cut_after = Some((requests, Cut::BeforeRequest));
+        assert_matches!(restore(&device, &code).await, Err(RecoveryError::Sdk(_)));
+        homeserver.reconnect();
+    }
+
+    homeserver.override_response("/_matrix/", not_found("").set_delay(Duration::from_secs(8)));
+    assert_matches!(restore(&device, &code).await, Err(RecoveryError::Sdk(_)));
     assert!(homeserver.writes().is_empty());
 
     homeserver.reconnect();
@@ -708,6 +818,11 @@ async fn cut_off_at_every_step(stored_key: bool, restart: bool, cut: Cut) {
 
         homeserver.state().cut_after = Some((steps, cut));
         let result = restore(&device, &code).await;
+
+        assert!(
+            matches!(result, Ok(_) | Err(RecoveryError::Sdk(_))),
+            "A cut off request shouldn't look like a wrong code: {result:?}"
+        );
 
         if !homeserver.state().was_cut {
             assert_matches!(result, Ok(Restored));
@@ -809,8 +924,8 @@ async fn test_two_devices_at_once_without_a_stored_key() {
     two_devices_at_once(false).await;
 }
 
-/// A device stores a key because it saw neither a key nor a backup, but another
-/// device finished in the meantime.
+/// A device stores the key because it saw neither a key nor a backup, not even
+/// right before storing it, but another device finished in the meantime.
 #[async_test]
 async fn test_a_key_stored_too_late_still_fits() {
     let homeserver = Homeserver::new().await;
@@ -826,7 +941,7 @@ async fn test_a_key_stored_too_late_still_fits() {
     {
         let mut state = homeserver.state();
         state.writes.clear();
-        state.hide_next_key = true;
+        state.hide_key = 2;
         state.hide_next_backup = true;
     }
 
@@ -854,4 +969,208 @@ async fn test_backup_is_replaced_during_the_upload() {
     assert_eq!(homeserver.state().backups.len(), 2);
     homeserver.assert_backed_up(&[&old_message]);
     homeserver.assert_code_fits_backup(&device, &code).await;
+}
+
+/// The device creates a backup with another key on its own, after
+/// `restore_missing_backup()` looked at its backup and before it uses it.
+#[async_test]
+async fn test_another_backup_of_the_same_device_is_noticed() {
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    let (code, old_message) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.lose_backups();
+
+    let backup_seen = Arc::new(Mutex::new(false));
+    {
+        let backup_seen = backup_seen.clone();
+        let mut state = homeserver.state();
+        state.delay_next_backup = Duration::from_millis(500);
+        state.after_backup = Some(Box::new(move |_| *backup_seen.lock().unwrap() = true));
+    }
+
+    let create = async {
+        while !*backup_seen.lock().unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        device.encryption().backups().create().await.unwrap();
+    };
+    let both = async { tokio::join!(restore(&device, &code), create) };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("The device should see its new backup");
+
+    assert_matches!(result, Ok(Restored));
+    assert_eq!(homeserver.state().backups.len(), 2);
+    homeserver.assert_backed_up(&[&old_message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+    homeserver.assert_new_device_can_read(&code, &old_message).await;
+}
+
+/// The device is still starting, and is about to create a backup on its own.
+#[async_test]
+async fn test_a_starting_device_creates_one_backup() {
+    let homeserver = Homeserver::new().await;
+    let first = homeserver.device("FIRST", None, false).await;
+    let (code, _) = set_up_recovery(&homeserver, &first).await;
+
+    homeserver.lose_backups();
+    homeserver.state().delay_no_backup = Duration::from_millis(300);
+
+    let requests = RequestConfig::new().disable_retry();
+    let device = homeserver.starting_device("DEVICE", None, true, requests).await;
+    let message = OldMessage::received_by(&device).await;
+
+    assert_matches!(restore(&device, &code).await, Ok(BackupExists));
+
+    assert_eq!(homeserver.state().backups.len(), 1);
+    homeserver.assert_backed_up(&[&message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+}
+
+/// Another device creates a backup and stores its key, after the device saw
+/// that there is neither and before it stores a key.
+#[async_test]
+async fn test_a_key_stored_by_another_device_is_kept() {
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    let (code, message) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.lose_backups();
+    forget_stored_key(&homeserver);
+
+    let hook = homeserver.backup_of_another_device(&code).await;
+    homeserver.state().after_no_backup = Some(hook);
+
+    assert_matches!(restore(&device, &code).await, Ok(BackupExists));
+
+    assert!(homeserver.writes().is_empty());
+    homeserver.assert_backed_up(&[&message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+    homeserver.assert_new_device_can_read(&code, &message).await;
+}
+
+/// The same while the device is about to replace the stored key with the one of
+/// its own backup.
+#[async_test]
+async fn test_a_key_stored_by_another_device_is_not_replaced() {
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    let (code, message) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.lose_backups();
+    device.encryption().backups().create().await.unwrap();
+
+    let hook = homeserver.backup_of_another_device(&code).await;
+    homeserver.state().after_backup = Some(hook);
+
+    assert_matches!(restore(&device, &code).await, Ok(BackupExists));
+
+    assert!(!homeserver.writes().contains(&"PUT m.megolm_backup.v1".to_owned()));
+    homeserver.assert_backed_up(&[&message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+}
+
+/// Another device replaces the stored key right after the device created a
+/// backup with it. The device hasn't used the key before, so it has to remember
+/// it.
+#[async_test]
+async fn test_the_key_of_the_created_backup_is_kept() {
+    let homeserver = Homeserver::new().await;
+    let first = homeserver.device("FIRST", None, false).await;
+    let (code, _) = set_up_recovery(&homeserver, &first).await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    let message = OldMessage::received_by(&device).await;
+
+    homeserver.lose_backups();
+
+    let hook = homeserver.backup_of_another_device(&code).await;
+    homeserver.state().after_create = Some(Box::new(move |state| {
+        // Only the key gets stored, the backup of the other device is older.
+        hook(state);
+        state.backups.pop();
+    }));
+
+    assert_matches!(restore(&device, &code).await, Ok(Restored));
+
+    homeserver.assert_backed_up(&[&message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+    homeserver.assert_new_device_can_read(&code, &message).await;
+}
+
+#[async_test]
+async fn test_nothing_is_created_after_disabling_recovery() {
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    let (code, _) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.state().allow_delete = true;
+    device.encryption().recovery().disable().await.unwrap();
+    {
+        let mut state = homeserver.state();
+        assert!(state.backups.is_empty());
+        state.allow_delete = false;
+        state.writes.clear();
+    }
+
+    assert_matches!(restore(&device, &code).await, Ok(BackupsDisabled));
+    assert!(homeserver.writes().is_empty());
+}
+
+/// Without a MAC in the description of the code, every code seems to be right.
+#[async_test]
+async fn test_no_key_is_computed_from_a_code_that_can_not_be_checked() {
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", None, false).await;
+    set_up_recovery(&homeserver, &device).await;
+
+    homeserver.lose_backups();
+    forget_stored_key(&homeserver);
+
+    for (name, content) in &mut homeserver.state().account_data {
+        if name.starts_with("m.secret_storage.key.") {
+            content.as_object_mut().unwrap().remove("mac").unwrap();
+        }
+    }
+
+    let wrong_code = SecretStorageKey::new().to_base58();
+    assert_matches!(restore(&device, &wrong_code).await, Err(RecoveryError::SecretStorage(_)));
+    assert!(homeserver.writes().is_empty());
+}
+
+/// The homeserver went back to an older copy of the same backup.
+///
+/// This needs a store on disk, the one in memory can't forget which room keys
+/// are in a backup.
+#[async_test]
+async fn test_room_keys_missing_from_the_backup_are_uploaded_again() {
+    let directory = tempdir().unwrap();
+    let homeserver = Homeserver::new().await;
+    let device = homeserver.device("DEVICE", Some(directory.path()), false).await;
+    let (code, message) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.state().backups.last_mut().unwrap().keys.clear();
+
+    assert_matches!(restore(&device, &code).await, Ok(BackupExists));
+    homeserver.assert_backed_up(&[&message]);
+}
+
+/// The device repeats requests on its own, like a real client.
+#[async_test]
+async fn test_a_repeated_create_request_uses_the_same_key() {
+    let homeserver = Homeserver::new().await;
+    let requests = RequestConfig::short_retry();
+    let device = homeserver.starting_device("DEVICE", None, false, requests).await;
+    let (code, message) = set_up_recovery(&homeserver, &device).await;
+
+    homeserver.lose_backups();
+    homeserver.state().lose_create_answers = 1;
+
+    assert_matches!(restore(&device, &code).await, Ok(Restored));
+
+    assert_eq!(homeserver.state().backups.len(), 2);
+    homeserver.assert_backed_up(&[&message]);
+    homeserver.assert_code_fits_backup(&device, &code).await;
+    homeserver.assert_new_device_can_read(&code, &message).await;
 }

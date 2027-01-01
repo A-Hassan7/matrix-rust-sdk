@@ -221,9 +221,12 @@ pub enum MissingBackupOutcome {
     /// access to the backup yet, call the method again.
     KeyNotStored,
     /// The homeserver has a backup, but neither secret storage nor this device
-    /// has its key. Nothing was changed.
+    /// has its key. Calling the method again on this device alone doesn't help.
+    ///
+    /// Another device might have created the backup, and might be about to
+    /// store its key.
     KeyUnknown,
-    /// Backups are switched off for the account. Nothing was changed.
+    /// Backups are switched off for the account.
     BackupsDisabled,
 }
 
@@ -945,8 +948,12 @@ impl Encryption {
     /// A backup is only created if the homeserver says that there is none and
     /// backups are not switched off for the account. No backup is ever deleted.
     ///
+    /// Call this after [`Encryption::recover()`] succeeded.
+    ///
     /// An error means that a step failed or that the state of the account
-    /// couldn't be determined. It is always safe to call this method again.
+    /// couldn't be determined. It is always safe to call this method again. A
+    /// wrong recovery key is a [`RecoveryError::SecretStorage`], a failed
+    /// request is a [`RecoveryError::Client`].
     pub async fn restore_missing_backup(
         &self,
         mut recovery_key: String,
