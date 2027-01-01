@@ -4,6 +4,7 @@ mod cross_signing;
 mod dehydrated_devices;
 mod own_devices;
 mod recovery;
+mod restore_missing_backup;
 mod room_creation;
 mod secret_storage;
 mod shared_history;

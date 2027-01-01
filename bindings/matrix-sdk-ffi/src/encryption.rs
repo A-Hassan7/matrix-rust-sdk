@@ -207,6 +207,42 @@ impl From<matrix_sdk::encryption::recovery::RecoveryError> for RecoveryError {
     }
 }
 
+/// What [`Encryption::restore_missing_backup()`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MissingBackupOutcome {
+    /// The homeserver had no backup. A new one has been created, its key is in
+    /// secret storage, and all room keys of this device have been uploaded.
+    Restored,
+    /// The homeserver has a backup and its key is in secret storage. All room
+    /// keys of this device have been uploaded.
+    BackupExists,
+    /// The homeserver has a backup and this device has its key, but the key
+    /// could not be put into secret storage. The recovery key doesn't give
+    /// access to the backup yet, call the method again.
+    KeyNotStored,
+    /// The homeserver has a backup, but neither secret storage nor this device
+    /// has its key. Calling the method again on this device alone doesn't help.
+    ///
+    /// Another device might have created the backup, and might be about to
+    /// store its key.
+    KeyUnknown,
+    /// Backups are switched off for the account. If this happened while the
+    /// method was running, it might have created a backup before.
+    BackupsDisabled,
+}
+
+impl From<recovery::MissingBackupOutcome> for MissingBackupOutcome {
+    fn from(value: recovery::MissingBackupOutcome) -> Self {
+        match value {
+            recovery::MissingBackupOutcome::Restored => Self::Restored,
+            recovery::MissingBackupOutcome::BackupExists => Self::BackupExists,
+            recovery::MissingBackupOutcome::KeyNotStored => Self::KeyNotStored,
+            recovery::MissingBackupOutcome::KeyUnknown => Self::KeyUnknown,
+            recovery::MissingBackupOutcome::BackupsDisabled => Self::BackupsDisabled,
+        }
+    }
+}
+
 pub type Result<A, E = RecoveryError> = std::result::Result<A, E>;
 
 impl From<matrix_sdk::encryption::backups::futures::SteadyStateError> for SteadyStateError {
@@ -905,6 +941,33 @@ impl Encryption {
         recovery_key.zeroize();
 
         Ok(result?)
+    }
+
+    /// Create a new backup if the account lost its backup, without changing the
+    /// recovery key, and upload all room keys of this device.
+    ///
+    /// A backup is only created if the homeserver says that there is none and
+    /// backups are not switched off for the account. No backup is ever deleted.
+    ///
+    /// Call [`Encryption::recover()`] with the same recovery key first, not
+    /// [`Encryption::recover_and_fix_backup()`], which can delete a backup.
+    /// Call this method too if `recover` fails because the backup decryption
+    /// key does not match the latest backup version, this device might have the
+    /// right one.
+    ///
+    /// An error means that a step failed or that the state of the account
+    /// couldn't be determined. It is always safe to call this method again. A
+    /// wrong recovery key is a [`RecoveryError::SecretStorage`], a failed
+    /// request is a [`RecoveryError::Client`].
+    pub async fn restore_missing_backup(
+        &self,
+        mut recovery_key: String,
+    ) -> Result<MissingBackupOutcome> {
+        let result = self.inner.recovery().restore_missing_backup(&recovery_key).await;
+
+        recovery_key.zeroize();
+
+        Ok(result?.into())
     }
 
     pub fn verification_state(&self) -> VerificationState {

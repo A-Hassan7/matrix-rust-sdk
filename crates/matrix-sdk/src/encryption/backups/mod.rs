@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
+use http::StatusCode;
 #[cfg(feature = "experimental-encrypted-state-events")]
 use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_base::crypto::{
@@ -628,6 +629,103 @@ impl Backups {
         &self,
     ) -> impl Stream<Item = Result<RoomKeyImportResult, BroadcastStreamRecvError>> + use<> {
         BroadcastStream::new(self.client.inner.e2ee.backup_state.room_keys_broadcaster.subscribe())
+    }
+
+    /// Like [`Backups::get_current_version()`], but only returns `None` if the
+    /// homeserver itself says that there is no backup.
+    ///
+    /// Any other failure, like a 404 response that doesn't come with the error
+    /// code defined for a missing backup, is an error.
+    pub(crate) async fn get_current_version_strict(
+        &self,
+    ) -> Result<Option<get_latest_backup_info::v3::Response>, Error> {
+        match self.client.send(get_latest_backup_info::v3::Request::new()).await {
+            Ok(response) => Ok(Some(response)),
+            Err(error) => {
+                let no_backup = error.as_client_api_error().is_some_and(|error| {
+                    error.status_code == StatusCode::NOT_FOUND
+                        && error.error_kind() == Some(&ErrorKind::NotFound)
+                });
+
+                if no_backup { Ok(None) } else { Err(error.into()) }
+            }
+        }
+    }
+
+    /// Create a backup version on the homeserver which uses the given key, but
+    /// only if the homeserver says that there is no backup.
+    ///
+    /// This only creates the backup and remembers its key and version, use
+    /// [`Backups::maybe_enable_backups()`] to start using it.
+    ///
+    /// Returns whether a backup has been created.
+    pub(crate) async fn create_missing_version(
+        &self,
+        decryption_key: &BackupDecryptionKey,
+    ) -> Result<bool, Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        let mut backup_info = decryption_key.to_backup_info();
+
+        if let Err(e) = olm_machine.backup_machine().sign_backup(&mut backup_info).await {
+            warn!("Unable to sign the newly created backup version: {e:?}");
+        }
+
+        let algorithm = Raw::new(&backup_info)?.cast();
+
+        // There is no request to create a backup only if there is none, so
+        // check this as late as possible.
+        if self.get_current_version_strict().await?.is_some() {
+            return Ok(false);
+        }
+
+        self.client.inner.e2ee.backup_state.clear_backup_exists_on_server();
+        // Repeating the request would skip the check above, so if it fails let
+        // the caller start over.
+        let response = self
+            .client
+            .send(create_backup_version::v3::Request::new(algorithm))
+            .with_request_config(self.client.request_config().disable_retry())
+            .await?;
+
+        // Keep the key. If another device replaces the one in secret storage,
+        // this might be the only place that has it.
+        self.handle_deleted_backup_version(olm_machine).await?;
+        olm_machine
+            .backup_machine()
+            .save_decryption_key(Some(decryption_key.to_owned()), Some(response.version))
+            .await?;
+
+        Ok(true)
+    }
+
+    /// Whether this device uses the given backup version, with the key that
+    /// belongs to it.
+    pub(crate) async fn uses_version(
+        &self,
+        version: &str,
+        backup_info: &RoomKeyBackupInfo,
+    ) -> Result<bool, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let backup_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?.backup_machine();
+        let keys = backup_machine.get_backup_keys().await?;
+
+        Ok(backup_machine.enabled().await
+            && keys.backup_version.as_deref() == Some(version)
+            && keys.decryption_key.is_some_and(|key| key.backup_key_matches(backup_info)))
+    }
+
+    /// Stop using the current backup and forget which room keys are in it, so
+    /// that all of them get uploaded once the backup is enabled again.
+    pub(crate) async fn forget_uploaded_room_keys(&self) -> Result<(), Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+
+        let olm_machine = self.client.olm_machine().await;
+
+        self.handle_deleted_backup_version(olm_machine.as_ref().ok_or(Error::NoOlmMachine)?).await
     }
 
     /// Get info about the currently active backup from the server.

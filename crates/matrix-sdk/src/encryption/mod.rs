@@ -88,7 +88,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLockReadGuard};
+use tokio::sync::{Mutex, RwLockReadGuard, watch};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -2285,9 +2285,14 @@ impl Encryption {
         let mut tasks = self.client.inner.e2ee.tasks.lock();
 
         let this = self.clone();
+        let (running, ended) = watch::channel(());
 
+        tasks.setup_e2ee_ended = Some(ended);
         tasks.setup_e2ee = Some(spawn(
             async move {
+                // Gets dropped when the task ends, no matter how.
+                let _running = running;
+
                 // Update the current state first, so we don't have to wait for
                 // the result of network requests
                 this.update_verification_state().await;
@@ -2322,6 +2327,18 @@ impl Encryption {
             && let Err(err) = task.await
         {
             warn!("Error when initializing backups: {err}");
+        }
+    }
+
+    /// Like [`Encryption::wait_for_e2ee_initialization_tasks()`], but also
+    /// waits if somebody else is already waiting, or has stopped waiting.
+    pub(crate) async fn wait_until_e2ee_initialization_ended(&self) {
+        let ended = self.client.inner.e2ee.tasks.lock().setup_e2ee_ended.clone();
+
+        if let Some(mut ended) = ended {
+            // Nothing is ever sent, this returns an error once the task has
+            // ended.
+            while ended.changed().await.is_ok() {}
         }
     }
 
