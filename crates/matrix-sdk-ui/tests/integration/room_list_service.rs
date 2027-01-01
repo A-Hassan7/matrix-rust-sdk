@@ -1357,6 +1357,213 @@ async fn test_loading_states() -> Result<(), Error> {
 }
 
 #[async_test]
+async fn test_account_without_rooms_on_a_server_that_omits_empty_lists() -> Result<(), Error> {
+    let (client, server, room_list) = new_room_list_service().await?;
+    let user_id = client.user_id().unwrap().to_owned();
+
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+
+    let all_rooms = room_list.all_rooms().await?;
+    let mut loading_state = all_rooms.loading_state();
+    assert_next_matches!(loading_state, RoomListLoadingState::NotLoaded);
+
+    let (entries_stream, entries) = all_rooms.entries_with_dynamic_adapters(5);
+    let mut entries_stream = pin!(entries_stream);
+    entries.set_filter(Box::new(new_filter_non_left()));
+
+    // No room matches the list, so the responses don't name it.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Init => SettingUp,
+        assert timeout Some(0),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 19]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "0",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = SettingUp => Running,
+        assert timeout Some(0),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "1",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    // The list is loaded: the next request waits for something to happen.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Running => Running,
+        assert timeout Some(30000),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "2",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    yield_now().await;
+    assert_next_matches!(
+        loading_state,
+        RoomListLoadingState::Loaded { maximum_number_of_rooms: Some(0) }
+    );
+    assert_entries_batch! {
+        [entries_stream]
+        reset [];
+        end;
+    };
+    assert_pending!(entries_stream);
+
+    // The first room is there at once.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Running => Running,
+        assert timeout Some(30000),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "3",
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 1,
+                },
+            },
+            "rooms": {
+                "!r0:bar.org": {
+                    "initial": true,
+                    "bump_stamp": 1,
+                },
+            },
+        },
+    };
+
+    yield_now().await;
+    assert_next_matches!(
+        loading_state,
+        RoomListLoadingState::Loaded { maximum_number_of_rooms: Some(1) }
+    );
+    assert_entries_batch! {
+        [entries_stream]
+        push front [ "!r0:bar.org" ];
+        end;
+    };
+
+    // The list is missing, but the room is still known: the number stays.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Running => Running,
+        assert timeout Some(30000),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "4",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    yield_now().await;
+    assert_pending!(loading_state);
+
+    // The user leaves the last room, so the list is missing because it's empty.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Running => Running,
+        assert timeout Some(30000),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "5",
+            "lists": {},
+            "rooms": {
+                "!r0:bar.org": {
+                    "required_state": [
+                        {
+                            "content": {
+                                "membership": "leave",
+                            },
+                            "event_id": "$leave",
+                            "origin_server_ts": 2,
+                            "sender": user_id,
+                            "state_key": user_id,
+                            "type": "m.room.member",
+                        },
+                    ],
+                },
+            },
+        },
+    };
+
+    yield_now().await;
+    assert_next_matches!(
+        loading_state,
+        RoomListLoadingState::Loaded { maximum_number_of_rooms: Some(0) }
+    );
+
+    // And the requests still wait.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Running => Running,
+        assert timeout Some(30000),
+        assert request >= {
+            "lists": {
+                ALL_ROOMS: {
+                    "ranges": [[0, 0]],
+                },
+            },
+        },
+        respond with = {
+            "pos": "6",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    Ok(())
+}
+
+#[async_test]
 async fn test_dynamic_entries_stream() -> Result<(), Error> {
     let (_client, server, room_list) = new_room_list_service().await?;
 

@@ -32,7 +32,7 @@ use std::{
 use async_stream::stream;
 pub use client::{Version, VersionBuilder};
 use futures_core::stream::Stream;
-use matrix_sdk_base::RequestedRequiredStates;
+use matrix_sdk_base::{RequestedRequiredStates, RoomStateFilter};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, timer};
@@ -465,6 +465,43 @@ impl SlidingSync {
         Ok(update_summary)
     }
 
+    /// Handle the lists that were requested, but that the response doesn't
+    /// name.
+    ///
+    /// Some servers leave a list out of the response when no room matches it.
+    /// Without a number of rooms, the list never becomes fully loaded, and it
+    /// is requested again and again without long-polling. So it has 0 rooms,
+    /// but only if the client doesn't know any room either: a list can also be
+    /// missing because the server failed to compute it.
+    ///
+    /// This must be called after the rooms of the response have been handled.
+    async fn handle_missing_lists(
+        &self,
+        missing_lists: &[String],
+        update_summary: &mut UpdateSummary,
+    ) -> Result<()> {
+        let active_rooms =
+            RoomStateFilter::JOINED | RoomStateFilter::INVITED | RoomStateFilter::KNOCKED;
+
+        if missing_lists.is_empty()
+            || !self.inner.client.base_client().rooms_filtered(active_rooms).is_empty()
+        {
+            return Ok(());
+        }
+
+        let mut lists = self.inner.lists.write().await;
+
+        for list_name in missing_lists {
+            if let Some(list) = lists.get_mut(list_name)
+                && list.update(Some(0))?
+            {
+                update_summary.lists.push(list_name.clone());
+            }
+        }
+
+        Ok(())
+    }
+
     async fn generate_sync_request(
         &self,
     ) -> Result<(http::Request, RequestConfig, OwnedMutexGuard<SlidingSyncPositionMarkers>)> {
@@ -609,6 +646,7 @@ impl SlidingSync {
 
         // Prepare the request.
         let requested_required_states = RequestedRequiredStates::from(&request);
+        let requested_lists = request.lists.keys().cloned().collect::<Vec<_>>();
         let request = self.inner.client.send(request).with_request_config(request_config);
 
         // Send the request and get a response with end-to-end encryption
@@ -677,6 +715,12 @@ impl SlidingSync {
 
         debug!("Received response");
 
+        // Only the lists of this request: a list can have been added since.
+        let missing_lists = requested_lists
+            .into_iter()
+            .filter(|list_name| !response.lists.contains_key(list_name))
+            .collect::<Vec<_>>();
+
         // At this point, the request has been sent, and a response has been
         // received.
         //
@@ -699,9 +743,11 @@ impl SlidingSync {
             // `position_guard`, so we're fine.
 
             // Handle the response.
-            let updates = this
+            let mut updates = this
                 .handle_response(response, &mut position_guard, requested_required_states)
                 .await?;
+
+            this.handle_missing_lists(&missing_lists, &mut updates).await?;
 
             this.cache_to_storage(&position_guard).await?;
 
@@ -1105,7 +1151,7 @@ mod tests {
     use assert_matches::assert_matches;
     use event_listener::Listener;
     use futures_util::{StreamExt, future::join_all};
-    use matrix_sdk_base::{RequestedRequiredStates, RoomMemberships};
+    use matrix_sdk_base::{RequestedRequiredStates, RoomMemberships, RoomState};
     use matrix_sdk_common::executor::spawn;
     use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
@@ -3003,6 +3049,207 @@ mod tests {
 
         // All lists require a timeout.
         assert!(request.timeout.is_some());
+
+        Ok(())
+    }
+
+    /// The number of rooms of a list, as far as it is known.
+    async fn number_of_rooms(sliding_sync: &SlidingSync, list_name: &str) -> Option<u32> {
+        sliding_sync
+            .on_list(list_name, |list| ready(list.maximum_number_of_rooms()))
+            .await
+            .expect("the list should exist")
+    }
+
+    /// Respond to the next sliding sync request with these `lists`.
+    async fn mock_lists(server: &MockServer, pos: &str, lists: serde_json::Value) {
+        mock_lists_and_rooms(server, pos, lists, json!({})).await;
+    }
+
+    /// Respond to the next sliding sync request with these `lists` and `rooms`.
+    async fn mock_lists_and_rooms(
+        server: &MockServer,
+        pos: &str,
+        lists: serde_json::Value,
+        rooms: serde_json::Value,
+    ) {
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pos": pos,
+                "lists": lists,
+                "rooms": rooms,
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[async_test]
+    async fn test_only_the_lists_missing_from_the_response_have_no_rooms() -> Result<()> {
+        let (server, sliding_sync) = new_sliding_sync(vec![
+            SlidingSyncList::builder("foo").sync_mode(SlidingSyncMode::new_growing(10)),
+            SlidingSyncList::builder("bar").sync_mode(SlidingSyncMode::new_growing(10)),
+        ])
+        .await?;
+
+        mock_lists(&server, "0", json!({ "foo": { "count": 12 } })).await;
+        let summary = sliding_sync.sync_once().await?;
+
+        assert_eq!(summary.lists, ["foo", "bar"]);
+        assert_eq!(number_of_rooms(&sliding_sync, "foo").await, Some(12));
+        assert_eq!(number_of_rooms(&sliding_sync, "bar").await, Some(0));
+
+        // `foo` isn't fully loaded: its next rooms are requested without waiting.
+        {
+            let (request, _, _) = sliding_sync.generate_sync_request().await?;
+            assert!(request.timeout.is_none());
+            assert_eq!(request.lists["foo"].ranges, [(uint!(0), uint!(11))]);
+        }
+
+        mock_lists(&server, "1", json!({ "foo": { "count": 12 } })).await;
+        sliding_sync.sync_once().await?;
+
+        assert_eq!(number_of_rooms(&sliding_sync, "foo").await, Some(12));
+        assert_eq!(number_of_rooms(&sliding_sync, "bar").await, Some(0));
+
+        // Both are fully loaded.
+        let (request, _, _) = sliding_sync.generate_sync_request().await?;
+        assert!(request.timeout.is_some());
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_a_missing_list_keeps_its_number_while_a_room_is_known() -> Result<()> {
+        let (server, sliding_sync) = new_sliding_sync(vec![
+            SlidingSyncList::builder("foo").sync_mode(SlidingSyncMode::new_growing(10)),
+        ])
+        .await?;
+        let client = sliding_sync.inner.client.clone();
+        let room_id = room_id!("!r0:example.org");
+        let member = |membership: &str| {
+            json!({
+                "content": { "membership": membership },
+                "event_id": format!("${membership}"),
+                "origin_server_ts": 1,
+                "sender": client.user_id().unwrap(),
+                "state_key": client.user_id().unwrap(),
+                "type": "m.room.member",
+            })
+        };
+
+        for (pos, membership, state) in [
+            ("0", "invite", RoomState::Invited),
+            ("2", "knock", RoomState::Knocked),
+            ("4", "join", RoomState::Joined),
+        ] {
+            let room = if state == RoomState::Joined {
+                json!({ "initial": true, "required_state": [member(membership)] })
+            } else {
+                json!({ "initial": true, "invite_state": [member(membership)] })
+            };
+
+            mock_lists_and_rooms(
+                &server,
+                pos,
+                json!({ "foo": { "count": 1 } }),
+                json!({ room_id: room }),
+            )
+            .await;
+            sliding_sync.sync_once().await?;
+            assert_eq!(client.get_room(room_id).unwrap().state(), state);
+
+            // The server doesn't name the list, but the room is still there.
+            mock_lists(&server, "missing", json!({})).await;
+            let summary = sliding_sync.sync_once().await?;
+
+            assert!(summary.lists.is_empty());
+            assert_eq!(number_of_rooms(&sliding_sync, "foo").await, Some(1));
+        }
+
+        // The user leaves the last room. The list is missing because it's empty.
+        mock_lists_and_rooms(
+            &server,
+            "6",
+            json!({}),
+            json!({ room_id: { "required_state": [member("leave")] } }),
+        )
+        .await;
+        let summary = sliding_sync.sync_once().await?;
+
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Left);
+        assert_eq!(summary.lists, ["foo"]);
+        assert_eq!(number_of_rooms(&sliding_sync, "foo").await, Some(0));
+
+        let (request, _, _) = sliding_sync.generate_sync_request().await?;
+        assert!(request.timeout.is_some());
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_a_list_added_after_the_request_keeps_its_number_of_rooms() -> Result<()> {
+        let (server, sliding_sync) = new_sliding_sync(vec![
+            SlidingSyncList::builder("foo").sync_mode(SlidingSyncMode::new_growing(10)),
+        ])
+        .await?;
+
+        let (request, request_config, position_guard) =
+            sliding_sync.generate_sync_request().await?;
+
+        // `bar` is added while the request is in flight: the response can't know
+        // it.
+        sliding_sync
+            .add_list(SlidingSyncList::builder("bar").sync_mode(SlidingSyncMode::new_growing(10)))
+            .await?;
+
+        mock_lists(&server, "0", json!({})).await;
+        sliding_sync.send_sync_request(request, request_config, position_guard).await?;
+
+        assert_eq!(number_of_rooms(&sliding_sync, "foo").await, Some(0));
+        assert_eq!(number_of_rooms(&sliding_sync, "bar").await, None);
+
+        // `bar` is still to be loaded.
+        let (request, _, _) = sliding_sync.generate_sync_request().await?;
+        assert!(request.timeout.is_none());
+        assert_eq!(request.lists["bar"].ranges, [(uint!(0), uint!(9))]);
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_a_connection_without_lists_doesnt_change_the_lists_of_another() -> Result<()> {
+        let (server, room_list) = new_sliding_sync(vec![
+            SlidingSyncList::builder("foo").sync_mode(SlidingSyncMode::new_growing(10)),
+        ])
+        .await?;
+        let encryption = room_list
+            .inner
+            .client
+            .sliding_sync("encryption")?
+            .with_to_device_extension(
+                assign!(http::request::ToDevice::default(), { enabled: true }),
+            )
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
+            .build()
+            .await?;
+
+        mock_lists(&server, "0", json!({})).await;
+        room_list.sync_once().await?;
+        assert_eq!(number_of_rooms(&room_list, "foo").await, Some(0));
+
+        mock_lists(&server, "1", json!({ "foo": { "count": 1 } })).await;
+        room_list.sync_once().await?;
+        assert_eq!(number_of_rooms(&room_list, "foo").await, Some(1));
+
+        // A response to the other connection never names a list.
+        mock_lists(&server, "0", json!({})).await;
+        let summary = encryption.sync_once().await?;
+
+        assert!(summary.lists.is_empty());
+        assert!(encryption.inner.lists.read().await.is_empty());
+        assert_eq!(number_of_rooms(&room_list, "foo").await, Some(1));
 
         Ok(())
     }
