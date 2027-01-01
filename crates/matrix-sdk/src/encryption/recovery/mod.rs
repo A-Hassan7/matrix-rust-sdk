@@ -595,9 +595,15 @@ impl Recovery {
     /// already is one. If the homeserver has a backup whose key is known to
     /// this device but missing from secret storage, the key is put there.
     ///
-    /// Call this after [`Recovery::recover()`] succeeded. This method doesn't
-    /// import the cross-signing keys, and a backup created by an unverified
-    /// device isn't signed by the identity of the user.
+    /// Call [`Recovery::recover()`] with the same recovery key first. This
+    /// method doesn't import the cross-signing keys, and a backup created by an
+    /// unverified device isn't signed by the identity of the user. Don't use
+    /// [`Recovery::recover_and_fix_backup()`] for this, it can delete a backup.
+    ///
+    /// [`Recovery::recover()`] fails with
+    /// [`SecretStorageError::InconsistentBackupDecryptionKey`] if the
+    /// homeserver has a backup that doesn't fit the key in secret storage. Call
+    /// this method in that case too, this device might have the right key.
     ///
     /// It returns once all room keys have been uploaded, which can take a
     /// while. The progress can be observed using
@@ -643,7 +649,7 @@ impl Recovery {
         let backups = encryption.backups();
 
         // This might be about to create a backup.
-        encryption.wait_for_e2ee_initialization_tasks().await;
+        encryption.wait_until_e2ee_initialization_ended().await;
 
         // Switching backups off also removes the secret storage key, so check
         // this before using it.
@@ -670,13 +676,18 @@ impl Recovery {
             // get uploaded at any time.
             let uploaded_count = self.uploaded_room_key_count().await?;
 
-            let Some(version) = backups.get_current_version_strict().await? else {
+            let version = backups.get_current_version_strict().await?;
+
+            // Another device might be switching backups off right now. It
+            // deletes the backup first, so check this after looking for the
+            // backup.
+            if self.are_backups_marked_as_disabled_strict().await? {
+                return Ok(MissingBackupOutcome::BackupsDisabled);
+            }
+
+            let Some(version) = version else {
                 if created {
                     return Err(Self::unsettled("The created backup is missing"));
-                }
-
-                if self.are_backups_marked_as_disabled_strict().await? {
-                    return Ok(MissingBackupOutcome::BackupsDisabled);
                 }
 
                 if let Some(key) = stored_key {
@@ -748,6 +759,13 @@ impl Recovery {
                 warn!("The key of the current backup is unknown");
                 return Ok(MissingBackupOutcome::KeyUnknown);
             };
+
+            // A stored key that we could decrypt shows that the recovery key is
+            // right. Without one, don't encrypt anything using an unchecked
+            // one.
+            if stored_key.is_none() && store.key.derive_backup_decryption_key().is_none() {
+                return Err(SecretStorageError::MissingOrInvalidBackupDecryptionKey.into());
+            }
 
             if let Err(e) =
                 Self::put_backup_key(&store, stored_key.as_ref(), &key, &version.version).await

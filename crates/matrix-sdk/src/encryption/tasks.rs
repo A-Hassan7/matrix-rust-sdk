@@ -27,7 +27,7 @@ use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryp
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
 use ruma::{OwnedEventId, OwnedRoomId, serde::Raw};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, instrument, trace, warn};
 
 use crate::{
@@ -48,6 +48,8 @@ pub(crate) struct ClientTasks {
     pub(crate) update_recovery_state_after_backup: Option<JoinHandle<()>>,
     pub(crate) receive_historic_room_key_bundles: Option<BundleReceiverTask>,
     pub(crate) setup_e2ee: Option<JoinHandle<()>>,
+    /// Closed once the `setup_e2ee` task has ended.
+    pub(crate) setup_e2ee_ended: Option<watch::Receiver<()>>,
 }
 
 pub(crate) struct BackupUploadingTask {

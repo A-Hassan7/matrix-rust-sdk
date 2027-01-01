@@ -226,7 +226,8 @@ pub enum MissingBackupOutcome {
     /// Another device might have created the backup, and might be about to
     /// store its key.
     KeyUnknown,
-    /// Backups are switched off for the account.
+    /// Backups are switched off for the account. If this happened while the
+    /// method was running, it might have created a backup before.
     BackupsDisabled,
 }
 
@@ -948,7 +949,11 @@ impl Encryption {
     /// A backup is only created if the homeserver says that there is none and
     /// backups are not switched off for the account. No backup is ever deleted.
     ///
-    /// Call this after [`Encryption::recover()`] succeeded.
+    /// Call [`Encryption::recover()`] with the same recovery key first, not
+    /// [`Encryption::recover_and_fix_backup()`], which can delete a backup.
+    /// Call this method too if `recover` fails because the backup decryption
+    /// key does not match the latest backup version, this device might have the
+    /// right one.
     ///
     /// An error means that a step failed or that the state of the account
     /// couldn't be determined. It is always safe to call this method again. A

@@ -683,7 +683,13 @@ impl Backups {
         }
 
         self.client.inner.e2ee.backup_state.clear_backup_exists_on_server();
-        let response = self.client.send(create_backup_version::v3::Request::new(algorithm)).await?;
+        // Repeating the request would skip the check above, so if it fails let
+        // the caller start over.
+        let response = self
+            .client
+            .send(create_backup_version::v3::Request::new(algorithm))
+            .with_request_config(self.client.request_config().disable_retry())
+            .await?;
 
         // Keep the key. If another device replaces the one in secret storage,
         // this might be the only place that has it.

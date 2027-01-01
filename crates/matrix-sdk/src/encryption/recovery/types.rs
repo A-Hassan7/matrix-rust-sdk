@@ -116,7 +116,8 @@ pub enum MissingBackupOutcome {
     /// Another device might have created the backup, and might be about to
     /// store its key.
     KeyUnknown,
-    /// Backups are switched off for the account.
+    /// Backups are switched off for the account. If this happened while the
+    /// method was running, it might have created a backup before.
     BackupsDisabled,
 }
 

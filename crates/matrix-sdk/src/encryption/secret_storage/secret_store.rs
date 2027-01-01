@@ -16,6 +16,7 @@ use std::fmt;
 
 use matrix_sdk_base::crypto::{CrossSigningKeyExport, secret_storage::SecretStorageKey};
 use ruma::{
+    api::client::config::set_global_account_data,
     events::{
         AnyGlobalAccountDataEventContent, GlobalAccountDataEventType, secret::request::SecretName,
         secret_storage::secret::SecretEventContent,
@@ -31,7 +32,7 @@ use tracing::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{DecryptionError, Result, SecretStorageError};
-use crate::{Client, encryption::backups::EnableBackupError};
+use crate::{Client, config::RequestConfig, encryption::backups::EnableBackupError};
 
 #[cfg_attr(doc, doc = include_str!("../../../.cargo/mermaid.html"))]
 /// Secure key/value storage for Matrix users.
@@ -242,7 +243,7 @@ impl SecretStore {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn put_secret(&self, secret_name: impl Into<SecretName>, secret: &str) -> Result<()> {
-        self.update_secret(secret_name.into(), secret, |_| Ok(true)).await?;
+        self.update_secret(secret_name.into(), secret, None, |_| Ok(true)).await?;
 
         Ok(())
     }
@@ -251,7 +252,8 @@ impl SecretStore {
     /// stored still is the one the given function expects.
     ///
     /// The homeserver can't check this for us, so another device can still
-    /// change the secret between our last look at it and our request.
+    /// change the secret between our last look at it and our request. To keep
+    /// that time short, the request isn't repeated if it fails.
     ///
     /// Returns whether the secret has been stored.
     pub(crate) async fn replace_secret(
@@ -260,7 +262,9 @@ impl SecretStore {
         secret: &str,
         is_expected: impl FnOnce(Option<&str>) -> bool,
     ) -> Result<bool> {
-        self.update_secret(secret_name.clone(), secret, |content| {
+        let request_config = self.client.request_config().disable_retry();
+
+        self.update_secret(secret_name.clone(), secret, Some(request_config), |content| {
             let current = match content {
                 Some(content) => {
                     let content =
@@ -279,10 +283,14 @@ impl SecretStore {
 
     /// Store a secret if the given function, which gets the existing account
     /// data event, returns `true`.
+    ///
+    /// The `request_config` is only used for the request that stores the
+    /// secret.
     async fn update_secret(
         &self,
         secret_name: SecretName,
         secret: &str,
+        request_config: Option<RequestConfig>,
         should_store: impl FnOnce(Option<&Raw<AnyGlobalAccountDataEventContent>>) -> Result<bool>,
     ) -> Result<bool> {
         // This function does a read/update/store of an account data event
@@ -333,7 +341,17 @@ impl SecretStore {
 
         // Upload the modified account data event, now that the new secret has
         // been inserted.
-        self.client.account().set_account_data_raw(event_type, secret_content).await?;
+        let own_user = self.client.user_id().ok_or(crate::Error::AuthenticationRequired)?;
+        let request = set_global_account_data::v3::Request::new_raw(
+            own_user.to_owned(),
+            event_type,
+            secret_content,
+        );
+        self.client
+            .send(request)
+            .with_request_config(request_config)
+            .await
+            .map_err(crate::Error::from)?;
 
         Ok(true)
     }
