@@ -97,6 +97,29 @@ pub enum RecoveryState {
     Incomplete,
 }
 
+/// What [`Recovery::restore_missing_backup()`] found or did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingBackupOutcome {
+    /// The homeserver had no backup. A new one has been created, its key is in
+    /// secret storage, and all room keys of this device have been uploaded.
+    Restored,
+    /// The homeserver has a backup and its key is in secret storage. All room
+    /// keys of this device have been uploaded.
+    BackupExists,
+    /// The homeserver has a backup and this device has its key, but the key
+    /// could not be put into secret storage. The recovery key doesn't give
+    /// access to the backup yet, call the method again.
+    KeyNotStored,
+    /// The homeserver has a backup, but neither secret storage nor this device
+    /// has its key. Nothing was changed.
+    ///
+    /// Another device might have created the backup and might be about to store
+    /// its key.
+    KeyUnknown,
+    /// Backups are switched off for the account. Nothing was changed.
+    BackupsDisabled,
+}
+
 /// A hack to allow the `m.secret_storage.default_key` event to be "deleted".
 ///
 /// This allows us to set the `m.secret_storage.default_key` event to an empty

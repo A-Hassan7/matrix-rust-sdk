@@ -92,6 +92,7 @@
 
 use futures_core::{Future, Stream};
 use futures_util::StreamExt as _;
+use matrix_sdk_base::crypto::{store::types::BackupDecryptionKey, types::RoomKeyBackupInfo};
 use ruma::{
     api::client::keys::get_keys,
     events::{
@@ -104,20 +105,21 @@ use ruma::{
 };
 use serde_json::{json, value::to_raw_value};
 use tracing::{error, info, instrument, warn};
+use zeroize::Zeroizing;
 
 #[cfg(doc)]
-use crate::encryption::{
-    backups::Backups,
-    secret_storage::{SecretStorage, SecretStore},
-};
+use crate::encryption::{backups::Backups, secret_storage::SecretStorage};
 use crate::{
     Client,
-    encryption::{backups::BackupState, secret_storage::SecretStorageError},
+    encryption::{
+        backups::{BackupState, EnableBackupError},
+        secret_storage::{SecretStorageError, SecretStore},
+    },
 };
 
 pub mod futures;
 mod types;
-pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result};
+pub use self::types::{EnableProgress, MissingBackupOutcome, RecoveryError, RecoveryState, Result};
 use self::{
     futures::{Enable, RecoverAndReset, Reset},
     types::{BackupDisabledContent, SecretStorageDisabledContent},
@@ -576,6 +578,184 @@ impl Recovery {
         Ok(())
     }
 
+    /// Create a new backup if the account lost its backup, without changing the
+    /// recovery key.
+    ///
+    /// If the homeserver says that there is no backup, and backups are not
+    /// switched off for the account, this creates a new backup whose key can be
+    /// found in secret storage using the given recovery key. It then uploads
+    /// all room keys of this device.
+    ///
+    /// The key of the backup is put into secret storage before the backup is
+    /// created. If secret storage already has a key, the new backup uses it.
+    /// Multiple devices calling this method at the same time therefore use the
+    /// same key.
+    ///
+    /// This method never deletes a backup, and doesn't create one if there
+    /// already is one. If the homeserver has a backup whose key is known to
+    /// this device but missing from secret storage, the key is put there.
+    ///
+    /// It returns once all room keys have been uploaded, which can take a
+    /// while. The progress can be observed using
+    /// [`Backups::wait_for_steady_state()`].
+    ///
+    /// # Errors
+    ///
+    /// An error means that a step failed or that the state of the account
+    /// couldn't be determined. It is always safe to call this method again, it
+    /// continues from where it stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use matrix_sdk::{Client, encryption::recovery::MissingBackupOutcome};
+    /// # use url::Url;
+    /// # async {
+    /// # let homeserver = Url::parse("http://example.com")?;
+    /// # let client = Client::new(homeserver).await?;
+    /// let recovery = client.encryption().recovery();
+    ///
+    /// match recovery.restore_missing_backup("my recovery key or passphrase").await? {
+    ///     MissingBackupOutcome::Restored => println!("Created a new backup"),
+    ///     outcome => println!("No backup was created: {outcome:?}"),
+    /// }
+    /// # anyhow::Ok(()) };
+    /// ```
+    #[instrument(skip_all)]
+    pub async fn restore_missing_backup(&self, recovery_key: &str) -> Result<MissingBackupOutcome> {
+        /// Storing the key, creating the backup and using it take one round
+        /// each, the others are for changes made by other devices.
+        const MAX_ROUNDS: usize = 6;
+
+        let encryption = self.client.encryption();
+        let backups = encryption.backups();
+        let store = encryption.secret_storage().open_secret_store(recovery_key).await?;
+
+        let mut created = false;
+
+        // Every round looks at the state of the account and does a single step.
+        // That way it doesn't matter if a previous call was interrupted, or if
+        // another device changes something in the meantime.
+        for _ in 0..MAX_ROUNDS {
+            if self.are_backups_marked_as_disabled_strict().await? {
+                return Ok(MissingBackupOutcome::BackupsDisabled);
+            }
+
+            let stored_key = Self::stored_backup_key(&store).await?;
+
+            let Some(version) = backups.get_current_version_strict().await? else {
+                if created {
+                    return Err(Self::unsettled("The created backup is missing"));
+                }
+
+                if let Some(key) = stored_key {
+                    created = backups.create_missing_version(&key).await?;
+                } else {
+                    Self::store_backup_key(&store, &store.key.derive_backup_decryption_key())
+                        .await?;
+                }
+
+                continue;
+            };
+
+            let backup_info: RoomKeyBackupInfo =
+                version.algorithm.deserialize_as().map_err(crate::Error::from)?;
+
+            if let Some(key) = stored_key.filter(|key| key.backup_key_matches(&backup_info)) {
+                if self.use_backup_and_upload_keys(&key).await? {
+                    self.update_recovery_state_no_fail().await;
+
+                    return Ok(if created {
+                        MissingBackupOutcome::Restored
+                    } else {
+                        MissingBackupOutcome::BackupExists
+                    });
+                }
+
+                continue;
+            }
+
+            let local_key = {
+                let olm_machine = self.client.olm_machine().await;
+                let olm_machine = olm_machine.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+
+                olm_machine
+                    .backup_machine()
+                    .get_backup_keys()
+                    .await
+                    .map_err(crate::Error::from)?
+                    .decryption_key
+                    .filter(|key| key.backup_key_matches(&backup_info))
+            };
+
+            let Some(key) = local_key else {
+                warn!("The key of the current backup is unknown");
+                return Ok(MissingBackupOutcome::KeyUnknown);
+            };
+
+            // The next round checks that the key still is the one of the
+            // current backup.
+            if let Err(e) = Self::store_backup_key(&store, &key).await {
+                warn!("Could not put the key of the current backup into secret storage: {e:?}");
+                return Ok(MissingBackupOutcome::KeyNotStored);
+            }
+        }
+
+        Err(Self::unsettled("The backup keeps changing"))
+    }
+
+    fn unsettled(message: &'static str) -> RecoveryError {
+        crate::Error::UnknownError(message.into()).into()
+    }
+
+    async fn stored_backup_key(store: &SecretStore) -> Result<Option<BackupDecryptionKey>> {
+        let Some(secret) = store.get_secret(SecretName::RecoveryKey).await?.map(Zeroizing::new)
+        else {
+            return Ok(None);
+        };
+
+        let key = BackupDecryptionKey::from_base64(&secret)
+            .map_err(|_| SecretStorageError::MissingOrInvalidBackupDecryptionKey)?;
+
+        Ok(Some(key))
+    }
+
+    async fn store_backup_key(store: &SecretStore, key: &BackupDecryptionKey) -> Result<()> {
+        let secret = Zeroizing::new(key.to_base64());
+
+        Ok(store.put_secret(SecretName::RecoveryKey, &secret).await?)
+    }
+
+    /// Use the current backup, which has to belong to the given key, and upload
+    /// all room keys to it.
+    ///
+    /// Returns `false` if the backup was replaced in the meantime.
+    async fn use_backup_and_upload_keys(&self, key: &BackupDecryptionKey) -> Result<bool> {
+        let backups = self.client.encryption().backups();
+        let secret = Zeroizing::new(key.to_base64());
+
+        match backups.maybe_enable_backups(&secret).await {
+            Ok(true) => (),
+            Ok(false) | Err(EnableBackupError::InconsistentBackupDecryptionKey) => {
+                return Ok(false);
+            }
+            Err(EnableBackupError::Error(e)) => return Err(e.into()),
+        }
+
+        let result = backups.backup_room_keys().await;
+
+        // If the homeserver refuses the room keys since the backup isn't the
+        // current one anymore, backups get disabled. The upload task, which
+        // runs at the same time, might have been the one to notice.
+        if !backups.are_enabled().await {
+            return Ok(false);
+        }
+
+        result?;
+
+        Ok(true)
+    }
+
     /// Is this device the last device the user has?
     ///
     /// This method is useful to check if we should recommend to the user that
@@ -686,6 +866,21 @@ impl Recovery {
                 .await?
                 .map(|event| event.deserialize().map(|event| event.disabled).unwrap_or(false))
                 .unwrap_or(false))
+        }
+    }
+
+    /// Like [`Recovery::are_backups_marked_as_disabled()`], but fails if the
+    /// account data can't be understood.
+    async fn are_backups_marked_as_disabled_strict(&self) -> Result<bool> {
+        let account = self.client.account();
+
+        if let Some(content) = account.fetch_account_data_static::<KeyBackupEventContent>().await? {
+            return Ok(!content.deserialize().map_err(crate::Error::from)?.enabled);
+        }
+
+        match account.fetch_account_data_static::<BackupDisabledContent>().await? {
+            Some(content) => Ok(content.deserialize().map_err(crate::Error::from)?.disabled),
+            None => Ok(false),
         }
     }
 

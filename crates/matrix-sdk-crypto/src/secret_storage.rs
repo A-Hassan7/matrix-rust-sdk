@@ -25,6 +25,7 @@
 
 use std::fmt;
 
+use hkdf::Hkdf;
 use hmac::Hmac;
 pub use hmac::digest::MacError;
 use pbkdf2::pbkdf2;
@@ -51,12 +52,15 @@ use ruma::{
     serde::{Base64, JsonCastable},
 };
 use serde::{Deserialize, Serialize, de::Error};
-use sha2::Sha512;
+use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::ciphers::{AesHmacSha2Key, HmacSha256Mac, IV_SIZE, KEY_SIZE, MAC_SIZE};
+use crate::{
+    ciphers::{AesHmacSha2Key, HmacSha256Mac, IV_SIZE, KEY_SIZE, MAC_SIZE},
+    store::types::BackupDecryptionKey,
+};
 
 /// Error type for the decoding of a [`SecretStorageKey`].
 ///
@@ -359,6 +363,28 @@ impl SecretStorageKey {
         Self { storage_key_info, secret_key: key }
     }
 
+    /// Derive a [`BackupDecryptionKey`] from this secret storage key.
+    ///
+    /// The same secret storage key always gives the same backup decryption key.
+    /// This allows multiple devices to independently set up a backup for an
+    /// account that has no backup decryption key in secret storage, without
+    /// ending up with different keys.
+    ///
+    /// The key is derived with HKDF-SHA-256, like the keys that encrypt the
+    /// individual secrets, but for a different purpose. The secret storage key
+    /// can't be computed from it.
+    pub fn derive_backup_decryption_key(&self) -> BackupDecryptionKey {
+        const INFO: &[u8] = b"org.matrix.rust-sdk.derived_backup_decryption_key.v1";
+
+        let mut key = Box::new([0u8; BackupDecryptionKey::KEY_SIZE]);
+
+        Hkdf::<Sha256>::new(Some(&[0u8; 32]), self.secret_key.as_slice())
+            .expand(INFO, key.as_mut_slice())
+            .expect("We should be able to expand 32 bytes of output key material.");
+
+        BackupDecryptionKey { inner: key }
+    }
+
     /// Restore a [`SecretStorageKey`] from the given input and the description
     /// of the key.
     ///
@@ -627,6 +653,22 @@ mod test {
             secret.as_bytes(),
             decrypted,
             "Encryption roundtrip should result in the same plaintext"
+        );
+    }
+
+    #[test]
+    fn derived_backup_decryption_key() {
+        let key = |byte| SecretStorageKey::from_bytes("key_id".to_owned(), Box::new([byte; 32]));
+
+        // Devices with different versions of this code must agree on the key,
+        // so it must never change.
+        assert_eq!(
+            key(0).derive_backup_decryption_key().to_base64(),
+            "+Dyuf6AglbnZsFCu+ph2ZjQimyx2OkM7kc/pUsoGPl4"
+        );
+        assert_ne!(
+            key(0).derive_backup_decryption_key().to_base64(),
+            key(1).derive_backup_decryption_key().to_base64()
         );
     }
 

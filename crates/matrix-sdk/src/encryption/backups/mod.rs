@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
+use http::StatusCode;
 #[cfg(feature = "experimental-encrypted-state-events")]
 use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_base::crypto::{
@@ -628,6 +629,63 @@ impl Backups {
         &self,
     ) -> impl Stream<Item = Result<RoomKeyImportResult, BroadcastStreamRecvError>> + use<> {
         BroadcastStream::new(self.client.inner.e2ee.backup_state.room_keys_broadcaster.subscribe())
+    }
+
+    /// Like [`Backups::get_current_version()`], but only returns `None` if the
+    /// homeserver itself says that there is no backup.
+    ///
+    /// Any other failure, like a 404 response that doesn't come with the error
+    /// code defined for a missing backup, is an error.
+    pub(crate) async fn get_current_version_strict(
+        &self,
+    ) -> Result<Option<get_latest_backup_info::v3::Response>, Error> {
+        match self.client.send(get_latest_backup_info::v3::Request::new()).await {
+            Ok(response) => Ok(Some(response)),
+            Err(error) => {
+                let no_backup = error.as_client_api_error().is_some_and(|error| {
+                    error.status_code == StatusCode::NOT_FOUND
+                        && error.error_kind() == Some(&ErrorKind::NotFound)
+                });
+
+                if no_backup { Ok(None) } else { Err(error.into()) }
+            }
+        }
+    }
+
+    /// Create a backup version on the homeserver which uses the given key, but
+    /// only if the homeserver says that there is no backup.
+    ///
+    /// This only creates the backup on the homeserver, use
+    /// [`Backups::maybe_enable_backups()`] to start using it.
+    ///
+    /// Returns whether a backup has been created.
+    pub(crate) async fn create_missing_version(
+        &self,
+        decryption_key: &BackupDecryptionKey,
+    ) -> Result<bool, Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        let mut backup_info = decryption_key.to_backup_info();
+
+        if let Err(e) = olm_machine.backup_machine().sign_backup(&mut backup_info).await {
+            warn!("Unable to sign the newly created backup version: {e:?}");
+        }
+
+        let algorithm = Raw::new(&backup_info)?.cast();
+
+        // There is no request to create a backup only if there is none, so
+        // check this as late as possible.
+        if self.get_current_version_strict().await?.is_some() {
+            return Ok(false);
+        }
+
+        self.client.inner.e2ee.backup_state.clear_backup_exists_on_server();
+        self.client.send(create_backup_version::v3::Request::new(algorithm)).await?;
+
+        Ok(true)
     }
 
     /// Get info about the currently active backup from the server.

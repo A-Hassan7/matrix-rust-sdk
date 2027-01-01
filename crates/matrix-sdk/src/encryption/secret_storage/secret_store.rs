@@ -95,7 +95,7 @@ use crate::{Client, encryption::backups::EnableBackupError};
 /// [account data]: https://spec.matrix.org/v1.8/client-server-api/#client-config
 pub struct SecretStore {
     pub(super) client: Client,
-    pub(super) key: SecretStorageKey,
+    pub(crate) key: SecretStorageKey,
 }
 
 impl SecretStore {
