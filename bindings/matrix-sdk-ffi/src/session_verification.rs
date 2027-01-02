@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     Account,
     encryption::{
@@ -205,6 +205,7 @@ impl SessionVerificationController {
         // the wrong one. Only `listen_to_verification_request_changes` stores
         // it: it is told about both, in order.
         if !matches!(verification_request.start_sas().await, Ok(Some(_)))
+            && Self::is_waiting_for_a_start(&verification_request)
             && let Some(delegate) = Self::current_delegate(&self.delegate)
         {
             delegate.did_fail()
@@ -214,12 +215,19 @@ impl SessionVerificationController {
     }
 
     /// Confirm that the short auth strings match on both sides.
+    ///
+    /// Returns an error if there is no short auth string to confirm.
     pub async fn approve_verification(&self) -> Result<(), ClientError> {
         let sas_verification = self.sas_verification.read().unwrap().clone();
 
         let Some(sas_verification) = sas_verification else {
             return Err(ClientError::from_str("SAS verification missing", None));
         };
+
+        // `confirm()` does nothing then, and the caller would wait forever.
+        if !sas_verification.can_be_presented() {
+            return Err(ClientError::from_str("SAS verification can't be confirmed", None));
+        }
 
         Ok(sas_verification.confirm().await?)
     }
@@ -366,6 +374,21 @@ impl SessionVerificationController {
         Ok(())
     }
 
+    /// Does the request still need one of the two sides to start a SAS?
+    ///
+    /// If our own start couldn't be sent, it doesn't matter if the other side
+    /// has started one or knows ours after all. If the request was cancelled,
+    /// the delegate hears about that instead.
+    fn is_waiting_for_a_start(verification_request: &VerificationRequest) -> bool {
+        match verification_request.state() {
+            VerificationRequestState::Transitioned { verification } => {
+                verification.sas().is_none_or(|sas| matches!(sas.state(), SasState::Created { .. }))
+            }
+            VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => false,
+            _ => true,
+        }
+    }
+
     /// Clone the current delegate out of the lock, releasing the read guard
     /// before it is returned. Callbacks must never be invoked while the guard
     /// is held: a delegate that detaches itself via `set_delegate` (which takes
@@ -383,7 +406,8 @@ impl SessionVerificationController {
         request_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
         sas_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
     ) {
-        let mut stream = verification_request.changes();
+        // The request may have changed before this task started to run.
+        let mut stream = verification_request.state_and_changes();
 
         while let Some(state) = stream.next().await {
             match state {
@@ -395,13 +419,17 @@ impl SessionVerificationController {
 
                     *sas_verification.write().unwrap() = Some(verification.clone());
 
+                    // Listen before accepting. The other side may answer before
+                    // our request to accept has returned.
+                    let sas_changes = verification.state_and_changes();
+
                     if verification.accept().await.is_ok() {
                         if let Some(current_delegate) = Self::current_delegate(&delegate) {
                             current_delegate.did_start_sas_verification()
                         }
 
                         get_runtime_handle().spawn(Self::listen_to_sas_verification_changes(
-                            verification,
+                            sas_changes,
                             delegate.clone(),
                             sas_cancel_info.clone(),
                         ));
@@ -441,12 +469,10 @@ impl SessionVerificationController {
     }
 
     async fn listen_to_sas_verification_changes(
-        sas: SasVerification,
+        mut stream: impl Stream<Item = SasState> + Unpin,
         delegate: Delegate,
         sas_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
     ) {
-        let mut stream = sas.changes();
-
         while let Some(state) = stream.next().await {
             match state {
                 SasState::KeysExchanged { emojis, decimals } => {
@@ -564,7 +590,7 @@ mod sas_tests {
         ruma::{events::key::verification::VerificationMethod, owned_device_id, owned_user_id},
         test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use strass::assert_let;
     use wiremock::{
         Mock, MockGuard, ResponseTemplate,
@@ -623,9 +649,8 @@ mod sas_tests {
         fn did_finish(&self) {}
     }
 
-    /// Two devices of one user. The other one has asked for a verification, and
-    /// ours has accepted.
-    struct ReadyVerification {
+    /// Two devices of one user. The other one has asked for a verification.
+    struct TestVerification {
         queue: Arc<Mutex<PendingToDeviceMessages>>,
         _queue_guard: MockGuard,
         server: MatrixMockServer,
@@ -636,8 +661,9 @@ mod sas_tests {
         calls: Arc<Calls>,
     }
 
-    impl ReadyVerification {
-        async fn new() -> Self {
+    impl TestVerification {
+        /// Our device has received the request, and hasn't looked at it yet.
+        async fn requested() -> Self {
             let server = MatrixMockServer::new().await;
             server.mock_crypto_endpoints_preset().await;
 
@@ -683,15 +709,6 @@ mod sas_tests {
                 .await
                 .unwrap();
             server.sync_back_pending_to_device_messages(queue.clone(), &ours).await;
-            controller
-                .acknowledge_verification_request(
-                    user_id.to_string(),
-                    their_request.flow_id().to_owned(),
-                )
-                .await
-                .unwrap();
-            controller.accept_verification_request().await.unwrap();
-            server.sync_back_pending_to_device_messages(queue.clone(), &theirs).await;
 
             Self {
                 queue,
@@ -705,19 +722,59 @@ mod sas_tests {
             }
         }
 
-        /// Answer the `m.key.verification.start` of our device like this. It
-        /// isn't delivered to the other device then.
-        async fn respond_to_our_start_with(&self, response: ResponseTemplate) {
+        /// Our device has accepted the request.
+        async fn ready() -> Self {
+            let test = Self::requested().await;
+
+            test.controller
+                .acknowledge_verification_request(
+                    test.ours.user_id().unwrap().to_string(),
+                    test.their_request.flow_id().to_owned(),
+                )
+                .await
+                .unwrap();
+            test.controller.accept_verification_request().await.unwrap();
+            test.sync_theirs().await;
+
+            test
+        }
+
+        /// Answer our device like this when it sends an event of this type. The
+        /// event isn't delivered to the other device then.
+        async fn respond_to_our(&self, event_type: &str, response: ResponseTemplate) {
             let authorization = format!("Bearer {}", self.ours.access_token().unwrap());
 
             Mock::given(method("PUT"))
-                .and(path_regex(r"/sendToDevice/m\.key\.verification\.start/"))
+                .and(path_regex(format!("/sendToDevice/{}/", event_type.replace('.', r"\."))))
                 .and(header("authorization", authorization))
                 .respond_with(response)
                 .with_priority(1)
                 .expect(1)
                 .mount(self.server.server())
                 .await;
+        }
+
+        /// The content of an event for the other device that the homeserver has
+        /// received, even if the response is still on its way.
+        async fn received_by_the_homeserver(&self, event_type: &str) -> Value {
+            let path = format!("/sendToDevice/{event_type}/");
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let requests = self.server.server().received_requests().await.unwrap();
+
+                    if let Some(request) = requests.iter().find(|r| r.url.path().contains(&path)) {
+                        let body: Value = request.body_json().unwrap();
+                        let user_id = self.theirs.user_id().unwrap().as_str();
+                        let device_id = self.theirs.device_id().unwrap().as_str();
+                        return body["messages"][user_id][device_id].clone();
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Our device should have sent the event")
         }
 
         /// Deliver what has been sent to our device.
@@ -747,6 +804,10 @@ mod sas_tests {
         }
     }
 
+    fn rejection() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "No" }))
+    }
+
     async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !condition() {
@@ -763,12 +824,13 @@ mod sas_tests {
     /// shown.
     #[tokio::test]
     async fn approving_confirms_the_sas_that_replaced_ours_while_our_start_was_being_sent() {
-        let test = ReadyVerification::new().await;
+        let test = TestVerification::ready().await;
 
         // Both start. The response to our start takes until their start has
         // been received and accepted.
         let their_sas = test.their_request.start_sas().await.unwrap().unwrap();
-        test.respond_to_our_start_with(
+        test.respond_to_our(
+            "m.key.verification.start",
             ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(3)),
         )
         .await;
@@ -808,7 +870,7 @@ mod sas_tests {
     /// Only our device starts the SAS verification.
     #[tokio::test]
     async fn starting_a_sas_tells_the_delegate_once() {
-        let test = ReadyVerification::new().await;
+        let test = TestVerification::ready().await;
 
         test.controller.start_sas_verification().await.unwrap();
         wait_until("our own SAS", || test.calls.started() > 0).await;
@@ -839,12 +901,8 @@ mod sas_tests {
     /// The homeserver rejects our `m.key.verification.start`.
     #[tokio::test]
     async fn failing_to_send_our_start_tells_the_delegate_once() {
-        let test = ReadyVerification::new().await;
-        test.respond_to_our_start_with(ResponseTemplate::new(400).set_body_json(json!({
-            "errcode": "M_UNKNOWN",
-            "error": "No",
-        })))
-        .await;
+        let test = TestVerification::ready().await;
+        test.respond_to_our("m.key.verification.start", rejection()).await;
 
         test.controller.start_sas_verification().await.unwrap();
         wait_until("our own SAS", || test.calls.started() > 0).await;
@@ -853,5 +911,111 @@ mod sas_tests {
         assert_eq!(test.calls.received_data(), 0);
         assert_eq!(test.calls.failed(), 1);
         assert_eq!(test.calls.cancelled(), 0);
+    }
+
+    /// Our `m.key.verification.start` is rejected, but only after the other
+    /// device has started a SAS that replaced ours.
+    #[tokio::test]
+    async fn failing_to_send_a_replaced_start_is_not_a_failure() {
+        let test = TestVerification::ready().await;
+
+        test.their_request.start_sas().await.unwrap().unwrap();
+        test.respond_to_our(
+            "m.key.verification.start",
+            rejection().set_delay(Duration::from_secs(3)),
+        )
+        .await;
+
+        let start = tokio::spawn({
+            let controller = test.controller.clone();
+            async move { controller.start_sas_verification().await }
+        });
+        wait_until("our own SAS", || test.calls.started() == 1).await;
+
+        test.sync_ours().await;
+        wait_until("their SAS", || test.calls.started() == 2).await;
+        assert!(!start.is_finished(), "Our start should still be waiting for its response");
+        start.await.unwrap().unwrap();
+
+        assert_eq!(test.calls.started(), 2);
+        assert_eq!(test.calls.failed(), 0);
+        assert_eq!(test.calls.cancelled(), 0);
+    }
+
+    /// The keys are exchanged while the response to our
+    /// `m.key.verification.accept` is still on its way.
+    #[tokio::test]
+    async fn emojis_that_are_known_before_our_accept_has_returned_are_shown() {
+        let test = TestVerification::ready().await;
+
+        let their_sas = test.their_request.start_sas().await.unwrap().unwrap();
+        test.respond_to_our(
+            "m.key.verification.accept",
+            ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(3)),
+        )
+        .await;
+        test.sync_ours().await;
+
+        let accept = test.received_by_the_homeserver("m.key.verification.accept").await;
+        test.server
+            .mock_sync()
+            .ok_and_run(&test.theirs, |builder| {
+                builder.add_to_device_event(json!({
+                    "sender": test.ours.user_id().unwrap(),
+                    "type": "m.key.verification.accept",
+                    "content": accept,
+                }));
+            })
+            .await;
+
+        // Both keys.
+        test.sync_ours().await;
+        test.sync_theirs().await;
+        assert!(their_sas.can_be_presented(), "The other device should show the emojis");
+        assert_eq!(test.calls.started(), 0, "Our accept should still wait for its response");
+
+        wait_until("our emojis", || test.calls.received_data() > 0).await;
+        assert_eq!(test.calls.started(), 1);
+        assert_eq!(test.calls.failed(), 0);
+
+        test.controller.approve_verification().await.unwrap();
+        assert!(test.is_sent_to_theirs("m.key.verification.mac"));
+    }
+
+    /// The request of the other device was ignored, so a new one cancels both
+    /// before we can listen to it.
+    #[tokio::test]
+    async fn a_request_that_is_cancelled_from_the_start_tells_the_delegate() {
+        let test = TestVerification::requested().await;
+
+        // Our request goes to all devices at once, which the captured traffic
+        // doesn't support. The other device doesn't need to hear about it.
+        let authorization = format!("Bearer {}", test.ours.access_token().unwrap());
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/sendToDevice/m\.key\.verification\.(request|cancel)/"))
+            .and(header("authorization", authorization))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .with_priority(1)
+            .mount(test.server.server())
+            .await;
+
+        test.controller.request_device_verification().await.unwrap();
+
+        wait_until("the cancellation", || test.calls.cancelled() > 0).await;
+        assert_eq!(test.calls.cancelled(), 1);
+        assert_eq!(test.calls.started(), 0);
+        assert!(test.controller.request_cancel_info().is_some());
+    }
+
+    /// There is nothing to confirm before the emojis are known.
+    #[tokio::test]
+    async fn approving_without_emojis_is_an_error() {
+        let test = TestVerification::ready().await;
+
+        test.controller.start_sas_verification().await.unwrap();
+        wait_until("our own SAS", || test.calls.started() > 0).await;
+
+        assert!(test.controller.approve_verification().await.is_err());
+        assert!(!test.is_sent_to_theirs("m.key.verification.mac"));
     }
 }

@@ -811,6 +811,11 @@ impl VerificationRequest {
         content: OutgoingContent,
         other_device_id: DeviceIdOrAllDevices,
     ) -> Option<(Sas, OutgoingVerificationRequest)> {
+        // The request may have been cancelled while we were creating the SAS.
+        if self.is_cancelled() {
+            return None;
+        }
+
         // We may have previously started QR verification and generated a QR
         // code. If we now switch to SAS flow, the previous verification has to
         // be replaced
@@ -827,12 +832,14 @@ impl VerificationRequest {
                         "We have an ongoing QR verification, replacing with SAS"
                     );
                     self.verification_cache.replace(sas.clone().into())
-                } else {
-                    self.verification_cache.insert_sas(sas.clone());
+                } else if !self.verification_cache.insert_sas_unless_started(sas.clone()) {
+                    return None;
                 }
             }
             _ => {
-                self.verification_cache.insert_sas(sas.clone());
+                if !self.verification_cache.insert_sas_unless_started(sas.clone()) {
+                    return None;
+                }
             }
         }
 
@@ -850,12 +857,36 @@ impl VerificationRequest {
         };
 
         let mut guard = self.inner.write();
-        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
 
-        Some((sas, request))
+        match &*guard {
+            // The other side started a SAS after we had added ours to the
+            // cache, and it replaced ours.
+            InnerRequest::Transitioned(s)
+                if matches!(s.state.verification, Verification::SasV1(_)) =>
+            {
+                None
+            }
+            // Adding our SAS to the cache cancelled it, or somebody else did
+            // in the meantime. This must stay visible.
+            InnerRequest::Cancelled(_) => {
+                drop(guard);
+                // Don't leave a SAS behind that would cancel the next one. The
+                // other side hears about the cancelled request, and has never
+                // heard of this SAS.
+                let _ = sas.cancel();
+                None
+            }
+            _ => {
+                ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
+                Some((sas, request))
+            }
+        }
     }
 
     /// Transition from this verification request into a SAS verification flow.
+    ///
+    /// Returns `None` if the request can't be transitioned into one, or if the
+    /// other side has started a SAS in the meantime. That one goes on then.
     #[instrument(skip(self), fields(flow_id=self.flow_id.as_str()))]
     pub async fn start_sas(
         &self,
@@ -897,6 +928,15 @@ impl VerificationRequest {
     /// values.
     pub fn changes(&self) -> impl Stream<Item = VerificationRequestState> + use<> {
         self.inner.subscribe().map(|s| (&s).into())
+    }
+
+    /// Like [`VerificationRequest::changes`], but the stream starts with the
+    /// current state.
+    ///
+    /// Nothing can be missed or reported twice between looking at the current
+    /// state and listening for the changes.
+    pub fn state_and_changes(&self) -> impl Stream<Item = VerificationRequestState> + use<> {
+        self.inner.subscribe_reset().map(|s| (&s).into())
     }
 
     /// Get the current state the verification request is in.
@@ -1674,14 +1714,14 @@ mod tests {
     use matrix_sdk_qrcode::QrVerificationData;
     use matrix_sdk_test::async_test;
     use ruma::{
-        UserId, event_id, events::key::verification::VerificationMethod, owned_event_id,
-        owned_room_id, room_id, to_device::DeviceIdOrAllDevices,
+        TransactionId, UserId, event_id, events::key::verification::VerificationMethod,
+        owned_event_id, owned_room_id, room_id, to_device::DeviceIdOrAllDevices,
     };
     use strass::assert_let;
 
-    use super::VerificationRequest;
+    use super::{InnerRequest, RequestState, Transitioned, VerificationRequest};
     use crate::{
-        DeviceData, VerificationRequestState,
+        DeviceData, Sas, SasState, VerificationRequestState,
         types::requests::OutgoingVerificationRequest,
         verification::{
             FlowId, Verification, VerificationStore,
@@ -2109,6 +2149,90 @@ mod tests {
 
         assert_eq!(bob_device_data, other_device_data);
         assert!(alice_sas.is_cancelled());
+    }
+
+    /// Create a SAS like [`VerificationRequest::start_sas`] does, without
+    /// storing it in the request yet.
+    async fn create_sas(
+        request: &VerificationRequest,
+    ) -> (RequestState<Transitioned>, Sas, OutgoingContent) {
+        assert_let!(InnerRequest::Ready(state) = request.inner.get());
+
+        state.start_sas(request.we_started, request.inner.clone().into()).await.unwrap().unwrap()
+    }
+
+    /// The other side starts a SAS while we are creating ours. Theirs goes on,
+    /// and neither is cancelled.
+    #[async_test]
+    async fn test_start_received_while_creating_our_sas() {
+        let (alice, alice_store, _, bob_store) = setup_stores().await;
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+
+        let other_device_id = alice_request.inner.get().other_device_id();
+        let (new_state, sas, our_content) = create_sas(&alice_request).await;
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+
+        assert!(
+            alice_request.start_sas_helper(new_state, sas, our_content, other_device_id).is_none()
+        );
+
+        assert_let!(
+            VerificationRequestState::Transitioned {
+                verification: Verification::SasV1(alice_sas),
+                ..
+            } = alice_request.state()
+        );
+        assert_let!(SasState::Started { .. } = alice_sas.state());
+        assert!(alice_request.verification_cache.outgoing_requests().is_empty());
+    }
+
+    /// The request is cancelled while we are creating our SAS.
+    #[async_test]
+    async fn test_request_cancelled_while_creating_our_sas() {
+        let (alice, alice_store, _, bob_store) = setup_stores().await;
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        let other_device_id = alice_request.inner.get().other_device_id();
+        let (new_state, sas, content) = create_sas(&alice_request).await;
+        alice_request.cancel().unwrap();
+
+        assert!(alice_request.start_sas_helper(new_state, sas, content, other_device_id).is_none());
+        assert!(alice_request.is_cancelled());
+        assert!(
+            alice_request
+                .verification_cache
+                .get_sas(bob_id(), alice_request.flow_id().as_str())
+                .is_none()
+        );
+    }
+
+    /// There is a SAS of another flow with the same user, so both are
+    /// cancelled. The request must say so.
+    #[async_test]
+    async fn test_starting_a_sas_keeps_the_cancellation_by_another_flow() {
+        let (alice, alice_store, bob, bob_store) = setup_stores().await;
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        let identities = alice_store.get_identities(DeviceData::from_account(&bob)).await.unwrap();
+        let (other_sas, _) = Sas::start(identities, TransactionId::new(), true, None, None);
+        alice_request.verification_cache.insert_sas(other_sas.clone());
+
+        assert!(alice_request.start_sas().await.unwrap().is_none());
+        assert!(other_sas.is_cancelled());
+        assert!(alice_request.is_cancelled());
     }
 
     /// Build an outgoing Verification request

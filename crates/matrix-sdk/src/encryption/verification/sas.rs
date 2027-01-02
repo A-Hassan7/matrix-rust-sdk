@@ -322,6 +322,12 @@ impl SasVerification {
         self.inner.changes()
     }
 
+    /// Like [`SasVerification::changes`], but the stream starts with the
+    /// current state, so that nothing is missed.
+    pub fn state_and_changes(&self) -> impl Stream<Item = SasState> + use<> {
+        self.inner.state_and_changes()
+    }
+
     /// Get the current state the verification process is in.
     ///
     /// To listen to changes to the [`SasState`] use the
