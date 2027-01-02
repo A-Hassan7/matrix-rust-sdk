@@ -252,6 +252,14 @@ impl VerificationRequest {
         self.inner.changes().map(move |s| Self::convert_state(client.to_owned(), s))
     }
 
+    /// Like [`VerificationRequest::changes`], but the stream starts with the
+    /// current state, so that nothing is missed.
+    pub fn state_and_changes(&self) -> impl Stream<Item = VerificationRequestState> + use<> {
+        let client = self.client.to_owned();
+
+        self.inner.state_and_changes().map(move |s| Self::convert_state(client.to_owned(), s))
+    }
+
     /// Get the current state the verification request is in.
     ///
     /// To listen to changes to the [`VerificationRequestState`] use the

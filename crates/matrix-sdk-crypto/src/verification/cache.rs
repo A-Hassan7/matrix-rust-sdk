@@ -83,6 +83,36 @@ impl VerificationCache {
         let user_verifications =
             verification_write_guard.entry(verification.other_user().to_owned()).or_default();
 
+        self.insert_for_user(user_verifications, verification);
+    }
+
+    /// Add a SAS that we want to start to the cache, like
+    /// [`VerificationCache::insert`].
+    ///
+    /// Does nothing and returns `false` if there is an ongoing SAS of the same
+    /// flow already, because the other side was faster.
+    pub fn insert_sas_unless_started(&self, sas: Sas) -> bool {
+        let verification: Verification = sas.into();
+
+        let mut verification_write_guard = self.inner.verification.write();
+        let user_verifications =
+            verification_write_guard.entry(verification.other_user().to_owned()).or_default();
+
+        if let Some(Verification::SasV1(old)) = user_verifications.get(verification.flow_id())
+            && !old.is_cancelled()
+        {
+            return false;
+        }
+
+        self.insert_for_user(user_verifications, verification);
+        true
+    }
+
+    fn insert_for_user(
+        &self,
+        user_verifications: &mut BTreeMap<String, Verification>,
+        verification: Verification,
+    ) {
         // Cancel all the old verifications as well as the new one we have for
         // this user if someone tries to have two verifications going on at
         // once.

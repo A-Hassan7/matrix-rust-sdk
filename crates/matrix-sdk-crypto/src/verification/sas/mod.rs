@@ -744,6 +744,14 @@ impl Sas {
         self.inner.subscribe().map(|s| (&s).into())
     }
 
+    /// Like [`Sas::changes`], but the stream starts with the current state.
+    ///
+    /// Nothing can be missed or reported twice between looking at the current
+    /// state and listening for the changes.
+    pub fn state_and_changes(&self) -> impl Stream<Item = SasState> + use<> {
+        self.inner.subscribe_reset().map(|s| (&s).into())
+    }
+
     /// Get the current state of the verification process.
     pub fn state(&self) -> SasState {
         (&*self.inner.read()).into()
