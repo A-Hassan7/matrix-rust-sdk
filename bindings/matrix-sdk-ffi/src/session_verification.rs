@@ -28,7 +28,7 @@ use matrix_sdk::{
     ruma::events::key::verification::VerificationMethod,
 };
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
-use ruma::UserId;
+use ruma::{OwnedDeviceId, UserId};
 use tracing::{error, warn};
 
 use crate::{
@@ -157,6 +157,38 @@ impl SessionVerificationController {
         let methods = vec![VerificationMethod::SasV1];
         let verification_request =
             self.user_identity.request_verification_with_methods(methods).await?;
+
+        self.set_ongoing_verification_request(verification_request)
+    }
+
+    /// Request verification from one particular device of our own user.
+    ///
+    /// [`Self::request_device_verification`] asks the devices that are already
+    /// verified, and all of them only if there are none. This asks the given
+    /// one, whether it is verified or not, and no other.
+    ///
+    /// Returns an error if we don't know the device, or if it is this one.
+    ///
+    /// - `device_id` - The ID of the device.
+    pub async fn request_own_device_verification(
+        &self,
+        device_id: String,
+    ) -> Result<(), ClientError> {
+        let device_id = OwnedDeviceId::from(device_id);
+
+        let device = self
+            .encryption
+            .get_device(self.user_identity.user_id(), &device_id)
+            .await?
+            .ok_or(ClientError::from_str("Unknown device", None))?;
+
+        let our_device = self.encryption.get_own_device().await?;
+        if our_device.is_some_and(|ours| ours.device_id().as_str() == device_id.as_str()) {
+            return Err(ClientError::from_str("A device can't verify itself", None));
+        }
+
+        let methods = vec![VerificationMethod::SasV1];
+        let verification_request = device.request_verification_with_methods(methods).await?;
 
         self.set_ongoing_verification_request(verification_request)
     }
@@ -587,7 +619,10 @@ mod sas_tests {
     use matrix_sdk::{
         Client,
         encryption::verification::{VerificationRequest, VerificationRequestState},
-        ruma::{events::key::verification::VerificationMethod, owned_device_id, owned_user_id},
+        ruma::{
+            device_id, events::key::verification::VerificationMethod, owned_device_id,
+            owned_user_id,
+        },
         test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
     };
     use serde_json::{Value, json};
@@ -605,6 +640,7 @@ mod sas_tests {
     /// How often each callback was called.
     #[derive(Default)]
     struct Calls {
+        accepted: AtomicUsize,
         started: AtomicUsize,
         received_data: AtomicUsize,
         failed: AtomicUsize,
@@ -612,6 +648,10 @@ mod sas_tests {
     }
 
     impl Calls {
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
         fn started(&self) -> usize {
             self.started.load(Ordering::SeqCst)
         }
@@ -633,7 +673,9 @@ mod sas_tests {
 
     impl SessionVerificationControllerDelegate for CountingDelegate {
         fn did_receive_verification_request(&self, _: SessionVerificationRequestDetails) {}
-        fn did_accept_verification_request(&self) {}
+        fn did_accept_verification_request(&self) {
+            self.0.accepted.fetch_add(1, Ordering::SeqCst);
+        }
         fn did_start_sas_verification(&self) {
             self.0.started.fetch_add(1, Ordering::SeqCst);
         }
@@ -739,6 +781,29 @@ mod sas_tests {
             test
         }
 
+        /// A third device of the user, which our device has verified.
+        async fn add_verified_device(&self) -> Client {
+            let user_id = self.ours.user_id().unwrap();
+            let device = self
+                .server
+                .set_up_new_device_for_encryption(&self.ours, device_id!("B"), vec![])
+                .await;
+
+            let encryption = self.ours.encryption();
+            let ours_view = encryption.get_device(user_id, device_id!("B")).await.unwrap().unwrap();
+            ours_view.verify().await.unwrap();
+            self.server
+                .mock_sync()
+                .ok_and_run(&self.ours, |builder| {
+                    builder.add_change_device(user_id);
+                })
+                .await;
+
+            let ours_view = encryption.get_device(user_id, device_id!("B")).await.unwrap().unwrap();
+            assert!(ours_view.is_cross_signed_by_owner());
+            device
+        }
+
         /// Answer our device like this when it sends an event of this type. The
         /// event isn't delivered to the other device then.
         async fn respond_to_our(&self, event_type: &str, response: ResponseTemplate) {
@@ -787,6 +852,23 @@ mod sas_tests {
             self.server
                 .sync_back_pending_to_device_messages(self.queue.clone(), &self.theirs)
                 .await;
+        }
+
+        /// The ID of the verification that our device has asked the other one
+        /// for, before that is delivered.
+        fn requested_flow_id(&self) -> String {
+            let queue = self.queue.lock().unwrap();
+            let events = &queue[self.theirs.user_id().unwrap()][self.theirs.device_id().unwrap()];
+            let request = events
+                .iter()
+                .find(|event| {
+                    event.get_field::<String>("type").unwrap().as_deref()
+                        == Some("m.key.verification.request")
+                })
+                .expect("Our device should have asked the other one");
+
+            let content: Value = request.get_field("content").unwrap().unwrap();
+            content["transaction_id"].as_str().unwrap().to_owned()
         }
 
         /// Is an event of this type on its way to the other device?
@@ -1005,6 +1087,67 @@ mod sas_tests {
         assert_eq!(test.calls.cancelled(), 1);
         assert_eq!(test.calls.started(), 0);
         assert!(test.controller.request_cancel_info().is_some());
+    }
+
+    /// A new device has asked for a verification, which was cancelled. Another
+    /// device is verified already, so a request to all would only reach that
+    /// one.
+    #[tokio::test]
+    async fn a_request_to_one_device_reaches_it_although_another_one_is_verified() {
+        let test = TestVerification::ready().await;
+        test.controller.cancel_verification().await.unwrap();
+        wait_until("the cancellation", || test.calls.cancelled() > 0).await;
+        test.sync_theirs().await;
+        assert!(test.their_request.is_cancelled());
+
+        let verified = test.add_verified_device().await;
+
+        test.controller
+            .request_own_device_verification(test.theirs.device_id().unwrap().to_string())
+            .await
+            .unwrap();
+
+        assert!(test.is_sent_to_theirs("m.key.verification.request"));
+        assert!(
+            test.queue
+                .lock()
+                .unwrap()
+                .get(verified.user_id().unwrap())
+                .is_none_or(|devices| !devices.contains_key(verified.device_id().unwrap())),
+            "The other device shouldn't have been asked"
+        );
+
+        // The one that was asked can go on with it.
+        let flow_id = test.requested_flow_id();
+        test.sync_theirs().await;
+        let request = test
+            .theirs
+            .encryption()
+            .get_verification_request(test.ours.user_id().unwrap(), flow_id)
+            .await
+            .expect("The other device should know the request");
+        request.accept_with_methods(vec![VerificationMethod::SasV1]).await.unwrap();
+        test.sync_ours().await;
+        wait_until("their answer", || test.calls.accepted() > 0).await;
+
+        assert_eq!(test.calls.failed(), 0);
+        assert_eq!(test.calls.cancelled(), 1);
+    }
+
+    /// Nobody is asked then, neither another device nor all of them.
+    #[tokio::test]
+    async fn a_request_to_an_unknown_device_or_ourselves_is_an_error() {
+        let test = TestVerification::requested().await;
+
+        for device_id in ["UNKNOWN", test.ours.device_id().unwrap().as_str()] {
+            test.controller
+                .request_own_device_verification(device_id.to_owned())
+                .await
+                .unwrap_err();
+        }
+
+        assert!(!test.is_sent_to_theirs("m.key.verification.request"));
+        assert!(!test.their_request.is_cancelled());
     }
 
     /// There is nothing to confirm before the emojis are known.
