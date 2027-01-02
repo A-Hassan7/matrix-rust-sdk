@@ -613,22 +613,23 @@ mod sas_tests {
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
-        time::Duration,
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use matrix_sdk::{
         Client,
         encryption::verification::{VerificationRequest, VerificationRequestState},
         ruma::{
-            device_id, events::key::verification::VerificationMethod, owned_device_id,
-            owned_user_id,
+            OwnedUserId, api::client::keys::get_keys, device_id,
+            events::key::verification::VerificationMethod, owned_device_id, owned_user_id,
         },
         test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
     };
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
     use serde_json::{Value, json};
     use strass::assert_let;
     use wiremock::{
-        Mock, MockGuard, ResponseTemplate,
+        Mock, MockGuard, Request, ResponseTemplate,
         matchers::{header, method, path_regex},
     };
 
@@ -640,6 +641,8 @@ mod sas_tests {
     /// How often each callback was called.
     #[derive(Default)]
     struct Calls {
+        /// The flow IDs of the requests that were received.
+        requests: Mutex<Vec<String>>,
         accepted: AtomicUsize,
         started: AtomicUsize,
         received_data: AtomicUsize,
@@ -648,6 +651,10 @@ mod sas_tests {
     }
 
     impl Calls {
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
         fn accepted(&self) -> usize {
             self.accepted.load(Ordering::SeqCst)
         }
@@ -672,7 +679,9 @@ mod sas_tests {
     struct CountingDelegate(Arc<Calls>);
 
     impl SessionVerificationControllerDelegate for CountingDelegate {
-        fn did_receive_verification_request(&self, _: SessionVerificationRequestDetails) {}
+        fn did_receive_verification_request(&self, details: SessionVerificationRequestDetails) {
+            self.0.requests.lock().unwrap().push(details.flow_id);
+        }
         fn did_accept_verification_request(&self) {
             self.0.accepted.fetch_add(1, Ordering::SeqCst);
         }
@@ -1160,5 +1169,315 @@ mod sas_tests {
 
         assert!(test.controller.approve_verification().await.is_err());
         assert!(!test.is_sent_to_theirs("m.key.verification.mac"));
+    }
+
+    /// Our device, in a whole FFI client, and requests that other devices send
+    /// it before or after we know them.
+    struct RequestsOfNewDevices {
+        queue: Arc<Mutex<PendingToDeviceMessages>>,
+        _queue_guard: MockGuard,
+        server: MatrixMockServer,
+        user_id: OwnedUserId,
+        ours: Client,
+        controller: Arc<SessionVerificationController>,
+        calls: Arc<Calls>,
+        /// Owns the controller that the event handlers use.
+        _ffi_client: crate::client::Client,
+    }
+
+    impl RequestsOfNewDevices {
+        async fn new() -> Self {
+            let server = MatrixMockServer::new().await;
+            server.mock_crypto_endpoints_preset().await;
+
+            let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+            let queue_guard = server.capture_put_to_device_traffic(queue.clone()).await;
+
+            let user_id = owned_user_id!("@alice:example.org");
+            server.mock_get_profile(&user_id).ok_with_fields(vec![]).mount().await;
+
+            let ours = server
+                .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("C"))
+                .on_builder(|builder| {
+                    builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+                })
+                .build()
+                .await;
+            ours.encryption().wait_for_e2ee_initialization_tasks().await;
+            ours.encryption().bootstrap_cross_signing(None).await.unwrap();
+            server
+                .mock_sync()
+                .ok_and_run(&ours, |builder| {
+                    builder.add_change_device(&user_id);
+                })
+                .await;
+
+            let ffi_client =
+                crate::client::Client::new(ours.clone(), None, None, None).await.unwrap();
+            let controller = ffi_client.get_session_verification_controller().await.unwrap();
+            let calls = Arc::new(Calls::default());
+            controller.set_delegate(Some(Box::new(CountingDelegate(calls.clone()))));
+
+            Self {
+                queue,
+                _queue_guard: queue_guard,
+                server,
+                user_id,
+                ours,
+                controller,
+                calls,
+                _ffi_client: ffi_client,
+            }
+        }
+
+        /// A new device uploads its keys. Our device doesn't hear about it yet.
+        async fn add_device(&self, device_id: &str) {
+            let device = self
+                .server
+                .client_builder_for_crypto_end_to_end(&self.user_id, device_id.into())
+                .build()
+                .await;
+            self.server.mock_sync().ok_and_run(&device, |_| {}).await;
+        }
+
+        async fn knows_device(&self, device_id: &str) -> bool {
+            let encryption = self.ours.encryption();
+            encryption.get_device(&self.user_id, device_id.into()).await.unwrap().is_some()
+        }
+
+        /// A sync that says that our devices have changed, and delivers these
+        /// events. Our device asks for the keys only after that.
+        async fn sync(&self, events: impl IntoIterator<Item = Value>) {
+            self.server
+                .mock_sync()
+                .ok_and_run(&self.ours, |builder| {
+                    builder.add_change_device(&self.user_id);
+                    for event in events {
+                        builder.add_to_device_event(event);
+                    }
+                })
+                .await;
+        }
+
+        /// A request that a device of our user sent this many seconds ago.
+        fn request(&self, flow_id: &str, device_id: &str, age: u64) -> Value {
+            let sent = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - age;
+
+            json!({
+                "sender": self.user_id,
+                "type": "m.key.verification.request",
+                "content": {
+                    "from_device": device_id,
+                    "methods": ["m.sas.v1"],
+                    "timestamp": sent * 1000,
+                    "transaction_id": flow_id,
+                },
+            })
+        }
+
+        /// Don't answer our device when it asks for keys.
+        async fn reject_key_queries(&self) -> Arc<()> {
+            self.answer_key_queries(rejection()).await
+        }
+
+        /// Answer as if this device had been removed.
+        async fn hide_device(&self, device_id: &str) -> Arc<()> {
+            let mut keys = self.ours.send(get_keys::v3::Request::new()).await.unwrap();
+            let devices = keys.device_keys.get_mut(&self.user_id).unwrap();
+            devices.remove(<&matrix_sdk::ruma::DeviceId>::from(device_id)).unwrap();
+
+            self.answer_key_queries(ResponseTemplate::new(200).set_body_json(json!({
+                "device_keys": keys.device_keys,
+                "master_keys": keys.master_keys,
+                "self_signing_keys": keys.self_signing_keys,
+                "user_signing_keys": keys.user_signing_keys,
+            })))
+            .await
+        }
+
+        /// Answer like this until the returned guard is dropped. A `MockGuard`
+        /// can't do that: it may unmount another mock if there is a priority.
+        async fn answer_key_queries(&self, response: ResponseTemplate) -> Arc<()> {
+            let guard = Arc::new(());
+            let is_active = Arc::downgrade(&guard);
+
+            Mock::given(method("POST"))
+                .and(path_regex("/keys/query"))
+                .and(move |_: &Request| is_active.strong_count() > 0)
+                .respond_with(response)
+                .with_priority(1)
+                .mount(self.server.server())
+                .await;
+
+            guard
+        }
+
+        /// Does our device know a request with this ID?
+        async fn knows_request(&self, flow_id: &str) -> bool {
+            self.ours.encryption().get_verification_request(&self.user_id, flow_id).await.is_some()
+        }
+
+        /// The requests the app was told about, once nothing is on its way
+        /// anymore.
+        async fn requests_in_the_end(&self) -> Vec<String> {
+            // The handlers of a kept request run in a task of their own.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.calls.requests()
+        }
+    }
+
+    /// Our device was asleep while a new one signed in and asked for a
+    /// verification. So both arrive in the same sync, and we only get the keys
+    /// of the new device after that.
+    #[tokio::test]
+    async fn a_request_that_arrives_together_with_its_new_device_reaches_the_app_once() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+        assert!(!test.knows_device("A").await);
+
+        test.sync([test.request("flow", "A", 0)]).await;
+        wait_until("the request", || !test.calls.requests().is_empty()).await;
+
+        // Another answer with our devices doesn't bring it back.
+        test.sync([]).await;
+        assert_eq!(test.requests_in_the_end().await, ["flow"]);
+
+        // It can be accepted like any other.
+        test.controller
+            .acknowledge_verification_request(test.user_id.to_string(), "flow".to_owned())
+            .await
+            .unwrap();
+        test.controller.accept_verification_request().await.unwrap();
+
+        let queue = test.queue.lock().unwrap();
+        let answer = &queue[&test.user_id][device_id!("A")][0];
+        assert_eq!(
+            answer.get_field::<String>("type").unwrap().as_deref(),
+            Some("m.key.verification.ready")
+        );
+    }
+
+    /// The normal case: we don't need any keys then.
+    #[tokio::test]
+    async fn a_request_from_a_known_device_reaches_the_app_once() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+
+        let no_keys = test.reject_key_queries().await;
+        test.sync([test.request("flow", "A", 0)]).await;
+        assert_eq!(test.requests_in_the_end().await, ["flow"]);
+
+        drop(no_keys);
+        test.sync([]).await;
+        assert_eq!(test.requests_in_the_end().await, ["flow"]);
+    }
+
+    /// One request is too old when it arrives, the other one gets too old while
+    /// we wait for the keys.
+    #[tokio::test]
+    async fn a_request_that_is_too_old_once_the_device_is_known_is_dropped() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+
+        // A request is valid for 10 minutes.
+        let no_keys = test.reject_key_queries().await;
+        test.sync([test.request("too old", "A", 660), test.request("nearly", "A", 597)]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        drop(no_keys);
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+
+        assert!(test.requests_in_the_end().await.is_empty());
+        assert!(!test.knows_request("too old").await);
+        assert!(!test.knows_request("nearly").await);
+    }
+
+    /// The other request shows that both would still have been there.
+    #[tokio::test]
+    async fn a_request_that_is_cancelled_before_the_device_is_known_is_dropped() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+
+        let no_keys = test.reject_key_queries().await;
+        test.sync([test.request("cancelled", "A", 0), test.request("other", "A", 0)]).await;
+        test.sync([json!({
+            "sender": test.user_id,
+            "type": "m.key.verification.cancel",
+            "content": {
+                "code": "m.user",
+                "reason": "The user cancelled the verification.",
+                "transaction_id": "cancelled",
+            },
+        })])
+        .await;
+        assert!(test.requests_in_the_end().await.is_empty());
+
+        drop(no_keys);
+        test.sync([]).await;
+
+        assert_eq!(test.requests_in_the_end().await, ["other"]);
+        assert!(!test.knows_request("cancelled").await);
+    }
+
+    /// The answer doesn't have the device. That it appears later doesn't bring
+    /// the request back.
+    #[tokio::test]
+    async fn a_request_from_a_device_that_stays_unknown_is_dropped() {
+        let test = RequestsOfNewDevices::new().await;
+
+        test.sync([test.request("flow", "A", 0)]).await;
+        assert!(!test.knows_device("A").await);
+
+        test.add_device("A").await;
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+
+        assert!(test.requests_in_the_end().await.is_empty());
+        assert!(!test.knows_request("flow").await);
+    }
+
+    /// We knew the device, but it was removed before its request arrived.
+    #[tokio::test]
+    async fn a_request_from_a_removed_device_is_dropped() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+
+        let removed = test.hide_device("A").await;
+        test.sync([]).await;
+        assert!(!test.knows_device("A").await);
+        test.sync([test.request("flow", "A", 0)]).await;
+
+        drop(removed);
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+
+        assert!(test.requests_in_the_end().await.is_empty());
+        assert!(!test.knows_request("flow").await);
+    }
+
+    /// Only the newest few are kept, and other users can't push them out. Each
+    /// request cancels one that is still waiting, and itself, as it does if we
+    /// know the device. So of the last five, only the last one remains.
+    #[tokio::test]
+    async fn of_many_requests_at_once_only_the_newest_few_are_kept() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+
+        let ours = (1..=8).map(|i| test.request(&format!("flow {i}"), "A", 0));
+        let of_others = (1..=8).map(|i| {
+            let mut request = test.request(&format!("other {i}"), "M", 0);
+            request["sender"] = json!("@mallory:example.org");
+            request
+        });
+        test.sync(ours.chain(of_others)).await;
+
+        assert_eq!(test.requests_in_the_end().await, ["flow 8"]);
+        assert!(!test.knows_request("flow 3").await);
+        assert!(test.knows_request("flow 4").await);
     }
 }

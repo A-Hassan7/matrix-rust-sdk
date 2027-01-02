@@ -20,7 +20,7 @@ use ruma::{
     SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
-        key::verification::VerificationMethod,
+        key::verification::{VerificationMethod, request::ToDeviceKeyVerificationRequestEvent},
     },
     serde::Raw,
     uint,
@@ -39,8 +39,11 @@ use crate::{
     DeviceData, OtherUserIdentityData,
     olm::{PrivateCrossSigningIdentity, StaticAccountData},
     store::{CryptoStoreError, CryptoStoreWrapper},
-    types::requests::{
-        OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+    types::{
+        events::ToDeviceEvents,
+        requests::{
+            OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+        },
     },
 };
 
@@ -49,9 +52,16 @@ pub struct VerificationMachine {
     pub(crate) store: VerificationStore,
     verifications: VerificationCache,
     requests: Arc<StdRwLock<HashMap<OwnedUserId, HashMap<String, VerificationRequest>>>>,
+    /// To-device requests from devices of our own user that we don't know yet,
+    /// the oldest first. See [`Self::retry_kept_requests`].
+    kept_requests: Arc<StdRwLock<Vec<ToDeviceKeyVerificationRequestEvent>>>,
 }
 
 impl VerificationMachine {
+    /// How many requests from unknown devices we keep. If there are more, the
+    /// newest ones win.
+    const MAX_KEPT_REQUESTS: usize = 5;
+
     pub(crate) fn new(
         account: StaticAccountData,
         identity: Arc<Mutex<PrivateCrossSigningIdentity>>,
@@ -61,6 +71,7 @@ impl VerificationMachine {
             store: VerificationStore { account, private_identity: identity, inner: store },
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            kept_requests: Default::default(),
         }
     }
 
@@ -230,6 +241,87 @@ impl VerificationMachine {
             || timestamp.saturating_sub(now) > timestamp_threshold)
     }
 
+    /// Keep a request from a device that we don't know, until we have received
+    /// the keys of our devices.
+    ///
+    /// A new device and its request can arrive in the same sync, and we can
+    /// only ask for the keys after that. Only requests from our own user are
+    /// kept, so nobody else can fill this up.
+    fn keep_request(&self, event: &AnyEvent<'_>) {
+        let AnyEvent::ToDevice(ToDeviceEvents::KeyVerificationRequest(event)) = event else {
+            return;
+        };
+
+        if event.sender != self.own_user_id() {
+            return;
+        }
+
+        info!("Keeping the request until we have received the keys of our devices");
+
+        self.forget_kept_request(&event.content.transaction_id);
+
+        let mut kept_requests = self.kept_requests.write();
+        if kept_requests.len() >= Self::MAX_KEPT_REQUESTS {
+            kept_requests.remove(0);
+        }
+        kept_requests.push(event.clone());
+    }
+
+    fn forget_kept_request(&self, transaction_id: &TransactionId) {
+        self.kept_requests.write().retain(|e| e.content.transaction_id != transaction_id);
+    }
+
+    /// Is this a request that we keep, because we don't know its device yet?
+    pub(crate) fn is_kept_request(&self, event: &ToDeviceEvents) -> bool {
+        let ToDeviceEvents::KeyVerificationRequest(event) = event else { return false };
+
+        self.kept_requests
+            .read()
+            .iter()
+            .any(|e| e.content.transaction_id == event.content.transaction_id)
+    }
+
+    /// Process the requests from unknown devices again, now that we have
+    /// received the keys of our devices.
+    ///
+    /// They go through [`Self::receive_any_event`] like any other request, so
+    /// having been kept doesn't spare them any check.
+    ///
+    /// Must not run while a sync response is processed: a cancellation could
+    /// be missed then.
+    ///
+    /// Returns the events for which there is a [`VerificationRequest`] now. The
+    /// others are dropped, except if `keep_unknown` is set: then those whose
+    /// device is still unknown stay.
+    pub(crate) async fn retry_kept_requests(
+        &self,
+        keep_unknown: bool,
+    ) -> Vec<Raw<AnyToDeviceEvent>> {
+        let kept_requests = std::mem::take(&mut *self.kept_requests.write());
+        let mut events = vec![];
+
+        for event in kept_requests {
+            // This keeps the request again if the device is still unknown.
+            let to_device_event = ToDeviceEvents::KeyVerificationRequest(event.clone());
+            if let Err(e) = self.receive_any_event(&to_device_event).await {
+                warn!("Error processing a kept verification request again: {e:?}");
+            }
+
+            let transaction_id = &event.content.transaction_id;
+            if self.get_request(&event.sender, transaction_id).is_some() {
+                events.push(
+                    Raw::new(&event)
+                        .expect("Failed to serialize m.key.verification.request event")
+                        .cast(),
+                );
+            } else if !keep_unknown {
+                self.forget_kept_request(transaction_id);
+            }
+        }
+
+        events
+    }
+
     fn queue_up_content(
         &self,
         recipient: &UserId,
@@ -250,6 +342,8 @@ impl VerificationMachine {
 
     pub fn garbage_collect(&self) -> Vec<Raw<AnyToDeviceEvent>> {
         let mut events = vec![];
+
+        self.kept_requests.write().retain(|e| Self::is_timestamp_valid(e.content.timestamp));
 
         let mut requests: Vec<OutgoingVerificationRequest> = {
             let mut requests = self.requests.write();
@@ -396,6 +490,7 @@ impl VerificationMachine {
                         "Could not retrieve the device data for the incoming verification request, \
                          ignoring it"
                     );
+                    self.keep_request(&event);
                     return Ok(());
                 };
 
@@ -411,6 +506,12 @@ impl VerificationMachine {
                 self.insert_request(request);
             }
             AnyVerificationContent::Cancel(c) => {
+                if let FlowId::ToDevice(transaction_id) = &flow_id
+                    && event.sender() == self.own_user_id()
+                {
+                    self.forget_kept_request(transaction_id);
+                }
+
                 if let Some(verification) = self.get_request(event.sender(), flow_id.as_str()) {
                     verification.receive_cancel(event.sender(), c);
                 }
@@ -608,6 +709,7 @@ mod tests {
             store,
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            kept_requests: Default::default(),
         };
 
         (machine, bob_store)
