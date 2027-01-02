@@ -988,6 +988,17 @@ mod sas_tests {
     async fn a_request_that_is_cancelled_from_the_start_tells_the_delegate() {
         let test = TestVerification::requested().await;
 
+        // Our request goes to all devices at once, which the captured traffic
+        // doesn't support. The other device doesn't need to hear about it.
+        let authorization = format!("Bearer {}", test.ours.access_token().unwrap());
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/sendToDevice/m\.key\.verification\.(request|cancel)/"))
+            .and(header("authorization", authorization))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .with_priority(1)
+            .mount(test.server.server())
+            .await;
+
         test.controller.request_device_verification().await.unwrap();
 
         wait_until("the cancellation", || test.calls.cancelled() > 0).await;
