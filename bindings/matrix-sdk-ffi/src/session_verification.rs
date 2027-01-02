@@ -1282,17 +1282,28 @@ mod sas_tests {
 
         /// Answer as if this device had been removed.
         async fn hide_device(&self, device_id: &str) -> Arc<()> {
+            self.answer_key_queries(self.keys_without_device(device_id).await).await
+        }
+
+        /// The answer to a key query, but without this device.
+        async fn keys_without_device(&self, device_id: &str) -> ResponseTemplate {
             let mut keys = self.ours.send(get_keys::v3::Request::new()).await.unwrap();
             let devices = keys.device_keys.get_mut(&self.user_id).unwrap();
             devices.remove(<&matrix_sdk::ruma::DeviceId>::from(device_id)).unwrap();
 
-            self.answer_key_queries(ResponseTemplate::new(200).set_body_json(json!({
+            ResponseTemplate::new(200).set_body_json(json!({
                 "device_keys": keys.device_keys,
                 "master_keys": keys.master_keys,
                 "self_signing_keys": keys.self_signing_keys,
                 "user_signing_keys": keys.user_signing_keys,
-            })))
-            .await
+            }))
+        }
+
+        /// How many times the homeserver was asked for keys, even if the answer
+        /// is still on its way.
+        async fn key_queries(&self) -> usize {
+            let requests = self.server.server().received_requests().await.unwrap();
+            requests.iter().filter(|r| r.url.path().ends_with("/keys/query")).count()
         }
 
         /// Answer like this until the returned guard is dropped. A `MockGuard`
@@ -1437,6 +1448,44 @@ mod sas_tests {
 
         assert!(test.requests_in_the_end().await.is_empty());
         assert!(!test.knows_request("flow").await);
+    }
+
+    /// We asked for the keys before the device and its request arrived, and the
+    /// answer comes after them. It can't have the device, but the next one has.
+    #[tokio::test]
+    async fn an_older_answer_without_the_device_doesnt_drop_its_request() {
+        let test = RequestsOfNewDevices::new().await;
+        test.add_device("A").await;
+
+        let old_answer = test.keys_without_device("A").await.set_delay(Duration::from_secs(3));
+        let old_answer = test.answer_key_queries(old_answer).await;
+        let key_queries = test.key_queries().await;
+        let old_query = tokio::spawn({
+            let encryption = test.ours.encryption();
+            let user_id = test.user_id.clone();
+            async move { encryption.request_user_identity(&user_id).await.map(|_| ()) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while test.key_queries().await == key_queries {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Our device should have asked for the keys");
+        drop(old_answer);
+
+        // The query after this sync fails, so the old answer is the first one.
+        let no_keys = test.reject_key_queries().await;
+        test.sync([test.request("flow", "A", 0)]).await;
+        assert!(!old_query.is_finished(), "The old answer should still be on its way");
+        old_query.await.unwrap().unwrap();
+        assert!(!test.knows_device("A").await);
+        assert!(test.requests_in_the_end().await.is_empty());
+
+        drop(no_keys);
+        test.sync([]).await;
+        assert!(test.knows_device("A").await);
+        assert_eq!(test.requests_in_the_end().await, ["flow"]);
     }
 
     /// We knew the device, but it was removed before its request arrived.

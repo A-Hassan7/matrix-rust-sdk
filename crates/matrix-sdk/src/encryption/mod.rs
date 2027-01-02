@@ -677,8 +677,10 @@ impl Client {
 
         let response = self.send(request).await?;
         self.mark_request_as_sent(request_id, &response).await?;
-        self.encryption().update_state_after_keys_query(&response).await;
+        // First, as the other one may wait for the homeserver, and we could be
+        // aborted meanwhile. Nobody would process the requests again then.
         self.retry_verification_requests(&response).await;
+        self.encryption().update_state_after_keys_query(&response).await;
 
         Ok(response)
     }
