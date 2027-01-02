@@ -964,6 +964,42 @@ impl OlmMachine {
         self.inner.identity_manager.receive_keys_query_response(request_id, response).await
     }
 
+    /// Process the verification requests again that other devices of our own
+    /// user sent before we knew these devices.
+    ///
+    /// A new device and its request can arrive in the same sync. Such a request
+    /// is missing from the events that [`OlmMachine::receive_sync_changes`]
+    /// returns, and is kept for as long as a request is valid.
+    ///
+    /// To be called with each `/keys/query` response, after it has been passed
+    /// to [`OlmMachine::mark_request_as_sent`].
+    ///
+    /// Returns the events of the requests that
+    /// [`OlmMachine::get_verification_request`] knows now.
+    pub async fn retry_verification_requests(
+        &self,
+        response: &KeysQueryResponse,
+    ) -> StoreResult<Vec<ProcessedToDeviceEvent>> {
+        if !response.device_keys.contains_key(self.user_id()) {
+            return Ok(vec![]);
+        }
+
+        // Processing a sync response needs exclusive access to the cache. So
+        // no new request and no cancellation can arrive while we hold this.
+        let cache = self.store().cache().await?;
+
+        // If our devices changed again after the request for this response was
+        // built, the next response may have the device.
+        let key_query_manager =
+            self.inner.identity_manager.key_query_manager.synced(&cache).await?;
+        let needs_another_query =
+            key_query_manager.users_for_key_query().await.0.contains(self.user_id());
+
+        let events = self.inner.verification_machine.retry_kept_requests(needs_another_query).await;
+
+        Ok(events.into_iter().map(ProcessedToDeviceEvent::PlainText).collect())
+    }
+
     /// Get a request to upload E2EE keys to the server.
     ///
     /// Returns None if no keys need to be uploaded.
@@ -1675,7 +1711,9 @@ impl OlmMachine {
     /// Return the same event, decrypted if possible and needed.
     ///
     /// If we can identify that this to-device event came from a dehydrated
-    /// device, this method does not process it, and returns `None`.
+    /// device, this method does not process it, and returns `None`. It also
+    /// returns `None` for a verification request that is kept for
+    /// [`OlmMachine::retry_verification_requests`].
     #[instrument(skip_all, fields(sender, event_type, message_id))]
     async fn receive_to_device_event(
         &self,
@@ -1710,6 +1748,13 @@ impl OlmMachine {
             }
             e => {
                 self.handle_to_device_event(changes, &e).await;
+
+                // `retry_verification_requests` returns it once we know the
+                // device. Nobody could do anything with it before.
+                if self.inner.verification_machine.is_kept_request(&e) {
+                    return None;
+                }
+
                 Some(ProcessedToDeviceEvent::PlainText(raw_event))
             }
         }

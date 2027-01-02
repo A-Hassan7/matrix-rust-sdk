@@ -677,9 +677,36 @@ impl Client {
 
         let response = self.send(request).await?;
         self.mark_request_as_sent(request_id, &response).await?;
+        // First, as the other one may wait for the homeserver, and we could be
+        // aborted meanwhile. Nobody would process the requests again then.
+        self.retry_verification_requests(&response).await;
         self.encryption().update_state_after_keys_query(&response).await;
 
         Ok(response)
+    }
+
+    /// Call the event handlers for the verification requests that came from
+    /// devices which we only know since this `/keys/query` response.
+    async fn retry_verification_requests(&self, response: &get_keys::v3::Response) {
+        let events = match self.olm_machine().await.as_ref() {
+            Some(olm_machine) => olm_machine.retry_verification_requests(response).await,
+            None => return,
+        };
+
+        match events {
+            Ok(events) if events.is_empty() => {}
+            Ok(events) => {
+                // Whoever needs the keys shouldn't have to wait for the
+                // handlers.
+                let client = self.clone();
+                spawn(async move {
+                    if let Err(e) = client.handle_sync_to_device_events(&events).await {
+                        warn!("Error handling a kept verification request: {e}");
+                    }
+                });
+            }
+            Err(e) => warn!("Error processing the kept verification requests again: {e}"),
+        }
     }
 
     /// Construct a [`EncryptedFile`][ruma::events::room::EncryptedFile] by
